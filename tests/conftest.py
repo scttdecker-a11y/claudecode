@@ -11,7 +11,8 @@ from openclaw_crm import CRM, Config
 OWNER = "owner@ownfirm.example"
 
 DATA_TABLES = ["crm_orgs", "crm_org_domains", "crm_people", "crm_person_emails", "crm_person_phones",
-               "crm_affiliations", "crm_relationships", "crm_org_links", "crm_touches", "crm_sources",
+               "crm_affiliations", "crm_relationships", "crm_org_links", "crm_touches", "crm_opportunities",
+               "crm_stage_history", "crm_outbound", "crm_conflicts", "crm_sources",
                "crm_merges", "crm_review_queue", "crm_changes"]
 
 

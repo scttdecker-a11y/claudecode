@@ -1,15 +1,15 @@
 """Sync jobs: each idempotent and keyed on the source's own IDs, so a rerun adds no rows."""
 
 from .base import CallableProvider, JsonFileProvider, ListProvider, run
-from .jobs import CalendarJob, FirefliesJob, MailJob, MessagesJob, QuickBooksJob
+from .jobs import CalendarJob, DraftsJob, FirefliesJob, MailJob, MessagesJob, QuickBooksJob
 from .openclaw import OpenClawJob
 
 JOBS = {job.name: job for job in (MailJob(), CalendarJob(), FirefliesJob(), MessagesJob(), QuickBooksJob(),
-                                  OpenClawJob())}
+                                  OpenClawJob(), DraftsJob())}
 
 # Suggested schedules (launchd/cron), from the brief.
 SCHEDULES = {"mail": "hourly", "calendar": "hourly", "fireflies": "daily", "messages": "daily",
-             "quickbooks": "daily", "openclaw": "after each OpenClaw snapshot"}
+             "quickbooks": "daily", "openclaw": "after each OpenClaw snapshot", "drafts": "hourly"}
 
 
 def run_job(crm, name: str, *, provider=None, input_path: str | None = None, dry_run: bool = False) -> dict:

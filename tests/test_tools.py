@@ -28,7 +28,7 @@ def test_tools_register_and_round_trip(crm):
                                                  "type": "sponsor", "next_step": "Send recap",
                                                  "next_step_due": "2026-12-20"})
     assert rel["record"]["relationship"]["cadence_days"] == 14
-    person = _call(server, "crm_upsert_person", {"caller": "maya", "full_name": "Ana Ruiz",
+    person = _call(server, "crm_upsert_person", {"caller": "assistant", "full_name": "Ana Ruiz",
                                                  "emails": ["aruiz@kestrel.example"], "role": "partner"})
     assert person["record"]["affiliations"][0]["org"]["name"] == "Kestrel Partners"
     touch = _call(server, "crm_log_touch", {"caller": "owner", "channel": "call", "at": "2026-12-15",
@@ -49,7 +49,7 @@ def test_tools_register_and_round_trip(crm):
     undo = _call(server, "crm_undo", {"caller": "owner", "batch_id": touch["batch_id"]})
     assert undo["reversed"] >= 1
     assert _call(server, "crm_get_org", {"name": "Kestrel"})["last_touch"] is None
-    batches = _call(server, "crm_undo", {})
+    batches = _call(server, "crm_undo", {"caller": "owner"})
     assert batches["batches"][0]["tool"] == "undo"
 
 
@@ -65,9 +65,9 @@ def test_tool_errors_reach_the_agent(crm):
 
 def test_review_queue_tool(crm):
     server = build_server(crm)
-    _call(server, "crm_upsert_person", {"caller": "sync", "full_name": "Jordan Lee",
+    _call(server, "crm_upsert_person", {"caller": "assistant", "full_name": "Jordan Lee",
                                         "emails": ["jordan@oldfirm.example"]})
-    _call(server, "crm_upsert_person", {"caller": "sync", "full_name": "Jordan Lee",
+    _call(server, "crm_upsert_person", {"caller": "assistant", "full_name": "Jordan Lee",
                                         "emails": ["jlee@newfirm.example"]})
     items = _call(server, "crm_review_queue", {"action": "list"})
     assert items["open"] == 1

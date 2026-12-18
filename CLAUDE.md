@@ -1,6 +1,6 @@
 # OpenClaw CRM: notes for Claude Code
 
-An agent-first CRM module meant to run inside OpenClaw on the owner's Mac mini. SQLite, MCP tools,
+An agent-first CRM module that runs wherever OpenClaw runs (the Mac mini, then a second host). SQLite, MCP tools,
 sync jobs. No UI. Read README.md for the design; this file is the working rules.
 
 ## This repository is public
@@ -11,12 +11,14 @@ sync jobs. No UI. Read README.md for the design; this file is the working rules.
 
 ## Layout
 
-- `src/openclaw_crm/schema.sql`: tables. Add columns with `IF NOT EXISTS`-safe migrations in `db.init_schema`.
+- `src/openclaw_crm/schema.sql`: tables, written for the current `SCHEMA_VERSION` (in `db.py`). A schema
+  change bumps the version and adds a step to `db.MIGRATIONS` that brings the previous version up to it.
 - `db.py`: connection, `Tx` (one transaction = one change-log batch), `undo_batch`.
 - `identity.py`: pure normalization and matching rules. `core.py`: every write. `queries.py`: every read.
+- `outreach.py`: `can_contact`, warm `paths` and `attribution`. `access.py`: the caller registry and data zones.
 - `importers.py`: bulk imports with savepoint dry runs. `sync/`: jobs and providers.
 - `tools.py`: the MCP tools (docstrings are what agents read: keep them accurate and short).
-- `cli.py`: the same operations from a shell, plus `check` and `openclaw-describe`.
+- `cli.py`: the same operations from a shell, plus `check`, `openclaw-describe` and `export-messages`.
 
 ## Rules the code depends on
 
@@ -28,6 +30,11 @@ sync jobs. No UI. Read README.md for the design; this file is the working rules.
   change a `do_not_contact` person.
 - New identity heuristics belong in `identity.py` with unit tests; anything uncertain goes to the
   review queue rather than merging.
+- Every read takes the caller's `Access` and filters with `queries.zone_sql`; tools pass their output
+  through `access.redact`. A client-zone record must never reach a caller not registered for that client.
+- Caller names starting with `sync` belong to the sync jobs; tools refuse them.
+- Stage changes on relationships and opportunities go through `core.record_stage_change`.
+- The drafting log carries note bodies and assessments: only the subject before " — " is ever kept.
 
 ## Commands
 
@@ -38,7 +45,8 @@ PYTHONPATH=src python3 -m openclaw_crm --db /tmp/x.db stats
 
 ## Not built yet
 
-- Provider functions for Gmail, Calendar, Fireflies and QuickBooks: they belong in OpenClaw, which
+- Provider functions for Gmail (mail and drafts), Calendar, Fireflies and QuickBooks: they belong in OpenClaw, which
   already holds the credentials (see docs/SYNC_FORMATS.md for the record shapes).
 - The `ie.db` column names are guessed; confirm with `crm openclaw-describe` on the Mac mini.
-- Registering the tools on openclaw-ie, the launchd agents, and the dashboard/brief cutover.
+- Registering the tools on openclaw-ie, the launchd agents, the dashboard/brief cutover, and the caller
+  registry entries for the 2027 agents (crm.toml, on the host).

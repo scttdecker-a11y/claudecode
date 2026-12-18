@@ -69,7 +69,9 @@ def test_dashboard_partners_import(crm):
     assert {p["name"] for p in kestrel["people"]} == {"Ana Ruiz", "B. Cole"}  # contacts deduped against people
     assert kestrel["last_touch"]["date"] == "2026-12-10"
     assert kestrel["portfolio"][0]["org"]["name"] == "Northwind Health"
-    assert kestrel["links"][0]["label"] == "Northwind Health (placed you)"
+    links = {(l["kind"], l["org"]["name"]) for l in kestrel["links"]}
+    assert links == {("owns", "Northwind Health"), ("placed_owner", "Northwind Health")}
+    assert any(l["label"] == "Northwind Health (placed you)" for l in kestrel["links"])
     north = queries.get_org(crm.conn, name="Northwind Health")
     assert north["relationship"]["type"] == "portfolio" and north["relationship"]["owner"]["name"] == "Kestrel Partners"
 

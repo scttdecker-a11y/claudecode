@@ -1,6 +1,6 @@
 # Sync record formats
 
-The `mail`, `calendar`, `fireflies` and `quickbooks` jobs take normalized records. A provider is a
+The `mail`, `calendar`, `fireflies`, `quickbooks` and `drafts` jobs take normalized records. A provider is a
 JSON array or JSONL file (`crm sync <job> --input file`), or a Python function named in `crm.toml`:
 
 ```toml
@@ -60,6 +60,39 @@ in the future, attendees who declined, resources, and meetings over `calendar_ma
 A transcript counts as the same touch as its calendar event: matched by `calendar_event_id`, by
 `ical_uid`, or by the same person within `meeting_dedupe_minutes` (default 30) from a different source.
 
+## drafts
+
+The prepared notes agents wrote and what became of them. One provider returns all five kinds; the job
+sorts them (log, draft, draft_gone, sent, reply, then by time), so order does not matter.
+
+```json
+{"id": "a1b2c3", "data": {"type": "follow_up", "status": "open", "messageId": "<draft message id>",
+ "threadId": "18c0a1b2c3d4e5f0", "basedOnMessageId": "18c0a1b2c3d4e5f6",
+ "to": "Jane Doe <jane@acme.example>", "created": "2026-12-01T08:00:00-08:00",
+ "subject": "Next steps on the plan — what the note answers"}}
+{"kind": "draft", "draft_id": "r-123", "message_id": "<draft message id>", "thread_id": "18c0a1b2c3d4e5f0",
+ "edited": true}
+{"kind": "draft_gone", "draft_id": "r-123"}
+{"kind": "sent", "message_id": "18c0ffff00001111", "thread_id": "18c0a1b2c3d4e5f0", "draft_id": "r-123",
+ "at": "2026-12-01T10:00:00-08:00", "to": ["jane@acme.example"], "subject": "Next steps on the plan"}
+{"kind": "reply", "message_id": "18c0ffff00002222", "thread_id": "18c0a1b2c3d4e5f0",
+ "at": "2026-12-02T09:00:00-08:00", "from": "Jane Doe <jane@acme.example>", "subject": "Re: Next steps"}
+```
+
+- A record with no `kind` is a document of the drafting task's log (`data/portfolio/drafts`), as
+  `{id, data}` or flat. `type` is the note's format; `status` `open` is prepared, `gone` and
+  `replaced` are not sent (until a send on the same draft or thread is seen); `flagged` entries were
+  never drafted and are skipped. The first address in `to` that is not the owner's is the recipient.
+- Only `subject` up to the first " — " is kept. Leave out `bodyStart`, `read`, `judgment` and any
+  other body or assessment field; if they are present they are ignored, never stored.
+- `draft` marks a note `edited` when the owner changed it before sending (`edited: true`).
+- A `sent` message is matched to its note by draft ID, then message ID, then thread (the newest
+  open note prepared before it). It becomes the note's `sent_touch_id`, under the same `gmail:<id>`
+  key `mail` uses, so the two jobs never double count.
+- The first `reply` on the thread after the send becomes the note's `reply_touch_id`.
+- Notes logged by agents through `crm_log_outbound` with a Gmail draft ID or thread are matched the
+  same way.
+
 ## quickbooks
 
 ```json
@@ -84,6 +117,10 @@ sent/received only) and the AddressBook, and yields one record per handle per da
 
 The job never creates people: it links a handle to a person already in the CRM by email, by a phone
 already on the person, or through the Contacts card (its emails, or a unique exact full name).
+
+When the CRM runs on another host than the Mac, run `crm export-messages ~/path/messages.jsonl` on
+the Mac (daily; `--days 7` by default), move the file across with OpenClaw's own sync, and run
+`crm sync messages --input ~/path/messages.jsonl` on the CRM host. Re-exporting a day is harmless.
 
 ## openclaw
 

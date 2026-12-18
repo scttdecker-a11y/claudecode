@@ -6,6 +6,8 @@ lines and source IDs only: no message, transcript or text bodies are ever read i
 
 from __future__ import annotations
 
+import re
+
 from .. import core
 from .. import identity as ident
 from .. import timeutil
@@ -333,3 +335,172 @@ class QuickBooksJob(Job):
             _count(stats, status)
         else:
             stats.bump("skipped_unknown_type")
+
+
+_EMAIL_RE = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)+")
+_DRAFT_ORDER = {"log": 0, "draft": 1, "draft_gone": 2, "sent": 3, "reply": 4}
+_LOG_STATUS = {"open": "prepared", "replaced": "not_sent"}
+
+
+class DraftsJob(Job):
+    """Prepared notes and what became of them: the drafting task's log, Gmail drafts, sent mail and replies.
+
+    Records (formats in docs/SYNC_FORMATS.md), processed in this order:
+      log         a document of the drafting log (data/portfolio/drafts), as {id, data: {...}} or flat:
+                  type (the note's format), status (open, gone, replaced, flagged), messageId, threadId,
+                  basedOnMessageId, to, created, subject. Flagged entries were never drafted and are skipped.
+                  Only the subject line before any " — " is kept; bodies and assessments are never read.
+      draft       {kind: "draft", draft_id, message_id?, thread_id?, edited?}: the draft still exists
+      draft_gone  {kind: "draft_gone", draft_id? , message_id?}: the draft was deleted without being sent
+      sent        {kind: "sent", message_id, thread_id, draft_id?, at, to[], subject?}
+      reply       {kind: "reply", message_id, thread_id, at, from}
+    A sent message is matched to its note by draft ID, then message ID, then thread; the first reply on the
+    thread after it is linked as reply_touch_id. Touches use the same keys as sync_mail (gmail:<message id>).
+    """
+    name = "drafts"
+    caller = "sync:drafts"
+
+    @staticmethod
+    def _kind(rec: dict) -> str:
+        kind = (rec.get("kind") or "").lower()
+        return kind if kind in _DRAFT_ORDER else "log"
+
+    def process(self, tx, records, stats):
+        records = sorted(records, key=lambda r: (_DRAFT_ORDER[self._kind(r)], str(r.get("at") or "")))
+        super().process(tx, records, stats)
+
+    def process_one(self, tx: Tx, rec: dict, stats: Stats) -> None:
+        getattr(self, f"_{self._kind(rec)}")(tx, rec, stats)
+
+    # -- helpers -----------------------------------------------------------------------------
+    @staticmethod
+    def _find(tx: Tx, *, draft_id=None, message_id=None, thread_id=None, statuses=None, before=None) -> dict | None:
+        row = core._find_outbound(tx, gmail_draft_id=draft_id, gmail_message_id=message_id)
+        if row is None and thread_id:
+            where = "gmail_thread_id = ?"
+            params: list = [str(thread_id)]
+            if statuses:
+                where += f" AND status IN ({','.join('?' for _ in statuses)})"
+                params += list(statuses)
+            for r in tx.all(f"SELECT * FROM crm_outbound WHERE {where} ORDER BY prepared_at DESC, id DESC", tuple(params)):
+                if before is None or timeutil.parse(r["prepared_at"]) <= before:
+                    return dict(r)
+        return row
+
+    @staticmethod
+    def _email_touch(tx: Tx, stats: Stats, pid: int, message_id: str, *, at, direction: str,
+                     subject=None, via=None) -> int:
+        row = tx.one("SELECT id FROM crm_touches WHERE event_key = ? AND person_id = ?", (f"gmail:{message_id}", pid))
+        if row:
+            return row["id"]
+        tid, status = core.record_touch(tx, person_id=pid, channel="email", direction=direction, at=at,
+                                        subject=subject, source="mail", source_ref=str(message_id),
+                                        event_key=f"gmail:{message_id}", via=via)
+        _count(stats, status)
+        return tid
+
+    # -- record kinds ------------------------------------------------------------------------
+    def _log(self, tx: Tx, rec: dict, stats: Stats) -> None:
+        cfg = tx.crm.config
+        data = rec.get("data", rec)
+        log_id = str(rec.get("id") or data.get("id") or "")
+        status = (data.get("status") or "").lower()
+        if status == "flagged" or (data.get("type") or "").lower() == "flagged":
+            stats.bump("skipped_flagged")
+            return
+        if not log_id:
+            raise ValueError("drafting log entry without an id")
+        recipients = [e for e in (ident.normalize_email(x) for x in _EMAIL_RE.findall(data.get("to") or ""))
+                      if e and e not in cfg.owner_emails]
+        pid = None
+        for e in recipients:
+            pid = core.find_person_by_email(tx, e)
+            if pid is None:
+                pid, _ = _participant(tx, stats, e, None, name_source="mail", source="drafts", source_ref=log_id)
+            if pid is not None:
+                break
+        if pid is None:
+            stats.bump("skipped_no_recipient")
+            return
+        subject = (data.get("subject") or "").split(" — ")[0].strip()[:300] or None
+        message_id = data.get("messageId") or None
+        new_status = _LOG_STATUS.get(status)
+        existing = core._find_outbound(tx, source_ref=f"drafts:{log_id}", gmail_message_id=message_id)
+        if existing is None:
+            if status == "gone":
+                new_status = "not_sent"  # a later sent record for the same draft or thread moves it to sent
+            res = core.log_outbound(tx, person_id=pid, format=data.get("type") or "draft", trigger="event",
+                                    trigger_ref=data.get("basedOnMessageId") or None, agent=cfg.drafts_agent,
+                                    status=new_status or "prepared", subject=subject, gmail_message_id=message_id,
+                                    gmail_thread_id=data.get("threadId") or None,
+                                    prepared_at=data.get("created") or None, source_ref=f"drafts:{log_id}")
+            stats.bump("notes_added")
+            return
+        if status == "gone" and existing["status"] in ("prepared", "edited"):
+            new_status = "not_sent"
+        if new_status and existing["status"] != "sent" and new_status != existing["status"]:
+            core.log_outbound(tx, outbound_id=existing["id"], status=new_status)
+            stats.bump("notes_updated")
+
+    def _draft(self, tx: Tx, rec: dict, stats: Stats) -> None:
+        row = self._find(tx, draft_id=rec.get("draft_id"), message_id=rec.get("message_id"))
+        if row is None:
+            stats.bump("drafts_unmatched")
+            return
+        updates = {"gmail_draft_id": rec.get("draft_id"), "gmail_message_id": rec.get("message_id"),
+                   "gmail_thread_id": rec.get("thread_id")}
+        if rec.get("edited") and row["status"] == "prepared":
+            updates["status"] = "edited"
+        res = core.log_outbound(tx, outbound_id=row["id"], **{k: v for k, v in updates.items() if v})
+        if res.get("changed"):
+            stats.bump("notes_updated")
+
+    def _draft_gone(self, tx: Tx, rec: dict, stats: Stats) -> None:
+        row = self._find(tx, draft_id=rec.get("draft_id"), message_id=rec.get("message_id"))
+        if row is not None and row["status"] in ("prepared", "edited"):
+            core.log_outbound(tx, outbound_id=row["id"], status="not_sent")
+            stats.bump("notes_updated")
+
+    def _sent(self, tx: Tx, rec: dict, stats: Stats) -> None:
+        at = timeutil.parse(rec["at"])
+        if tx.one("SELECT o.id FROM crm_outbound o JOIN crm_touches t ON t.id = o.sent_touch_id "
+                  "WHERE t.event_key = ?", (f"gmail:{rec['message_id']}",)):
+            return  # already linked on an earlier run
+        row = self._find(tx, draft_id=rec.get("draft_id"), message_id=rec.get("message_id"),
+                         thread_id=rec.get("thread_id"), statuses=("prepared", "edited", "not_sent"), before=at)
+        if row is None:
+            stats.bump("sent_unmatched")
+            return
+        if row["status"] == "sent" and row["sent_touch_id"]:
+            return
+        pid = row["person_id"]
+        to = [e for e, _ in _addrs(rec.get("to"))]
+        via = next((e for e in to if core.find_person_by_email(tx, e) == pid), to[0] if to else None)
+        tid = self._email_touch(tx, stats, pid, str(rec["message_id"]), at=at, direction="out",
+                                subject=rec.get("subject"), via=via) if pid is not None else None
+        core.log_outbound(tx, outbound_id=row["id"], status="sent", sent_touch_id=tid, sent_at=at,
+                          gmail_thread_id=rec.get("thread_id"))
+        stats.bump("notes_sent")
+
+    def _reply(self, tx: Tx, rec: dict, stats: Stats) -> None:
+        at = timeutil.parse(rec["at"])
+        thread = rec.get("thread_id")
+        if not thread:
+            return
+        for row in tx.all("SELECT * FROM crm_outbound WHERE gmail_thread_id = ? AND status = 'sent' "
+                          "AND reply_touch_id IS NULL ORDER BY sent_at", (str(thread),)):
+            if row["sent_at"] and timeutil.parse(row["sent_at"]) >= at:
+                continue
+            sender, name = _addr(rec.get("from"))
+            pid = core.find_person_by_email(tx, sender) if sender else None
+            if pid is None and sender:
+                pid, _ = _participant(tx, stats, sender, name, name_source="mail", source="drafts",
+                                      source_ref=str(rec.get("message_id")))
+            if pid is None:
+                stats.bump("replies_unmatched")
+                return
+            tid = self._email_touch(tx, stats, pid, str(rec["message_id"]), at=at, direction="in",
+                                    subject=rec.get("subject"), via=sender)
+            core.log_outbound(tx, outbound_id=row["id"], reply_touch_id=tid)
+            stats.bump("replies_linked")
+            return

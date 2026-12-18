@@ -197,3 +197,22 @@ def test_due_and_pipeline(crm):
     with crm.write("daily-brief", "t") as tx:
         core.set_relationship(tx, p, tier="B")
     assert queries.get_org(crm.conn, org_id=p)["relationship"]["cadence_days"] == 90
+
+
+def test_messages_export_for_another_host(crm, config, tmp_path):
+    """When the CRM runs away from the Mac, the Mac exports rollups and the CRM host syncs the file."""
+    from openclaw_crm.cli import export_messages
+    with crm.write("owner", "t") as tx:
+        core.upsert_person(tx, full_name="Dana Reyes", emails=["dana@northwind.example"])
+    ns = lambda unix: int((unix - 978307200) * 1e9)  # noqa: E731
+    _chat_db(tmp_path / "chat.db", [(1, 1, ns(1796220000), 0)])
+    _address_book(tmp_path / "ab")
+    config.messages_chat_db, config.addressbook_dir = tmp_path / "chat.db", tmp_path / "ab"
+    out = export_messages(config, str(tmp_path / "messages.jsonl"), days=36500)
+    assert out["records"] == 1
+    assert "secret" not in (tmp_path / "messages.jsonl").read_text()
+    res = run_job(crm, "messages", input_path=str(tmp_path / "messages.jsonl"))
+    assert res["stats"]["phones_added"] == 1
+    before = counts(crm)
+    run_job(crm, "messages", input_path=str(tmp_path / "messages.jsonl"))
+    assert counts(crm) == before

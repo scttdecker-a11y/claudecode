@@ -116,7 +116,7 @@ def test_do_not_contact_blocks_automated_changes(crm):
         core.upsert_person(tx, person_id=pid, title="Partner")
     assert _person(crm, pid)["title"] == "Partner"
     with pytest.raises(PermissionDenied):
-        with crm.write("maya", "t") as tx:
+        with crm.write("assistant", "t") as tx:
             core.upsert_person(tx, person_id=pid, do_not_contact=False)
 
 

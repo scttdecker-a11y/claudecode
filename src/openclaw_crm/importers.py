@@ -7,6 +7,7 @@ Formats:
   orgs                  CSV/JSON rows of organizations (the prospect tracker sheet, market maps)
   people                CSV/JSON rows of people
   dashboard_partners    the v2 dashboard's data/portfolio/partners documents
+  dashboard_contacts    the v2 dashboard's data/portfolio/contacts documents (the relationship log)
   quickbooks_customers  QuickBooks customers
   fireflies_contacts    Fireflies' contact list
 """
@@ -25,7 +26,8 @@ from . import core
 from . import identity as ident
 from .db import CRMError, Tx
 
-FORMATS = ("orgs", "people", "dashboard_partners", "quickbooks_customers", "fireflies_contacts")
+FORMATS = ("orgs", "people", "dashboard_partners", "dashboard_contacts", "quickbooks_customers",
+           "fireflies_contacts")
 
 TRUE_WORDS = {"y", "yes", "true", "1", "x", "flag", "flagged", "conflict"}
 FALSE_WORDS = {"", "n", "no", "false", "0", "none", "-", "n/a", "na"}
@@ -302,7 +304,90 @@ def import_dashboard_partner(tx: Tx, doc: dict, *, mapping=None, options=None, s
             existing = tx.one("SELECT type FROM crm_relationships WHERE org_id = ?", (target,))
             core.set_relationship(tx, target, type=None if existing else "portfolio", owner_org_id=oid,
                                   source=source, source_ref=slug)
-        core.add_org_link(tx, oid, label, to_org_id=target, source=source)
+        core.add_org_link(tx, oid, target, kind=_link_kind(label, rel_type), label=label, source=source)
+    return out
+
+
+def _link_kind(label: str, rel_type: str) -> str:
+    """The kind of the dashboard's free-text 'linked' entries: '(placed you)' is a placement, a sponsor's
+    company is owned by it."""
+    text = label.lower()
+    if "placed" in text:
+        return "placed_owner"
+    if "co-invest" in text or "coinvest" in text:
+        return "co_invests"
+    if "refer" in text:
+        return "refers"
+    if "compet" in text:
+        return "competes_with"
+    return "owns" if rel_type == "sponsor" else "other"
+
+
+# The relationship log's "lastWhat" values, as (channel, direction).
+LAST_WHAT = {"their email": ("email", "in"), "your email": ("email", "out"), "intro email": ("email", "both"),
+             "email": ("email", None), "meeting": ("meeting", "both"), "call": ("call", "both"),
+             "text": ("text", None), "their text": ("text", "in"), "your text": ("text", "out")}
+CONTACT_ORG_KINDS = {"ceo": "company", "recruiter": "search_firm"}
+
+
+def import_dashboard_contact(tx: Tx, doc: dict, *, mapping=None, options=None, source="dashboard", ref="") -> dict:
+    """One document of the v2 dashboard's data/portfolio/contacts collection (the relationship log).
+
+    Each becomes a person with an affiliation and a person-level relationship that keeps the log's type,
+    cadence, next step and follow-up date. The open follow-up to-do stays on the dashboard; its ID is kept
+    as the next step's source so the snapshot can hand it back."""
+    options = options or {}
+    cfg = tx.crm.config
+    data = doc.get("data", doc)
+    name = (data.get("name") or "").strip() or None
+    email = ident.normalize_email(data.get("email"))
+    slug_id = str(doc.get("id") or data.get("id") or re.sub(r"[^a-z0-9]+", "-", (name or email or "").lower()))
+    sref = f"contacts/{slug_id.strip('-')}"
+    if not name and not email:
+        return {"action": "skipped", "reason": "no name or email"}
+    rel_type = core.slug(data.get("type")) or "relationship"
+    out = {"name": name, "type": rel_type}
+    if rel_type not in core.REL_TYPES:
+        out["warning"] = f"type {rel_type!r} read as 'relationship'"
+        rel_type = "relationship"
+
+    domains = [d for d in (ident.normalize_domain(x) for x in _split(data.get("domains")))
+               if d and not ident.is_webmail(d, cfg.extra_webmail_domains)]
+    org_name = (data.get("org") or "").strip() or None
+    oid = None
+    for d in domains:
+        oid = core.find_org_by_domain(tx, d)
+        if oid:
+            break
+    if oid is None and org_name:
+        ids = core.find_orgs_by_name(tx, org_name)
+        oid = ids[0] if len(ids) == 1 else None
+    if oid is None and (org_name or domains):
+        oid = core.upsert_org(tx, name=org_name, domains=domains, kind=CONTACT_ORG_KINDS.get(rel_type),
+                              source=source, source_ref=sref)["org_id"]
+    role = (data.get("role") or "").strip() or None
+    res = core.resolve_person(tx, emails=[email] if email else [], name=name, name_source="import", org_id=oid,
+                              role=role, title=role, source=source, source_ref=sref)
+    pid = res["person_id"]
+    if pid is None:
+        return {"action": "skipped", "reason": "not a person", "email": email}
+    status = (data.get("status") or "").strip().lower()
+    rel = core.set_relationship(
+        tx, person_id=pid, type=rel_type, cadence_days=_int(data.get("cadence")),
+        next_step=(data.get("next") or "").strip() or None,
+        next_step_due=(data.get("followUp") or "").strip() or None,
+        stage="dormant" if status in ("dormant", "inactive", "paused") else None,
+        notes=(data.get("context") or "").strip() or None, source=source, source_ref=sref)
+    todo = (data.get("todo") or "").strip()
+    if todo and rel["relationship_id"]:
+        tx.add_source("relationship", rel["relationship_id"], "dashboard_todo", todo, field="next_step")
+    last = (data.get("last") or "").strip()
+    if last and options.get("seed_last_touch", True):
+        channel, direction = LAST_WHAT.get((data.get("lastWhat") or "").strip().lower(), ("other", None))
+        core.record_touch(tx, person_id=pid, org_id=oid, channel=channel, direction=direction, at=last,
+                          source=source, source_ref=f"{sref}:{last}", event_key=f"dashboard:{sref}:{last}")
+    out.update(action="created" if res["created"] else "updated", person_id=pid, org_id=oid,
+               relationship_id=rel["relationship_id"])
     return out
 
 
@@ -380,6 +465,7 @@ IMPORTERS: dict[str, tuple[Callable, str]] = {
     "orgs": (import_org_row, "import"),
     "people": (import_person_row, "import"),
     "dashboard_partners": (import_dashboard_partner, "dashboard"),
+    "dashboard_contacts": (import_dashboard_contact, "dashboard"),
     "quickbooks_customers": (import_quickbooks_customer, "quickbooks"),
     "fireflies_contacts": (import_fireflies_contact, "fireflies"),
 }

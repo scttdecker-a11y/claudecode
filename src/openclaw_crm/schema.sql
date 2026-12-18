@@ -1,12 +1,17 @@
 -- OpenClaw CRM schema (SQLite).
 --
--- The brief's seven core tables are crm_orgs, crm_people, crm_affiliations,
--- crm_relationships, crm_touches, crm_sources and crm_merges. The array fields
--- the brief puts on orgs and people (domains[], emails[], phones[]) live in
+-- The brief's twelve tables are crm_orgs, crm_people, crm_affiliations,
+-- crm_relationships, crm_touches, crm_sources, crm_merges, crm_opportunities,
+-- crm_stage_history, crm_org_links, crm_outbound and crm_conflicts. The array
+-- fields the brief puts on orgs and people (domains[], emails[], phones[]) live in
 -- their own tables so that one email or domain can belong to exactly one record,
 -- which identity resolution depends on. The remaining tables are bookkeeping:
--- the change log that makes every write reversible, the review queue, org-to-org
--- links, and sync job state.
+-- the change log that makes every write reversible, the review queue, and sync
+-- job state.
+--
+-- Data zones: orgs, people, touches and opportunities carry a zone ('yours',
+-- 'client' or 'public'). A client-zone record names its client in zone_org_id and
+-- is returned only to callers registered for that client (see access.py).
 --
 -- Timestamps are ISO 8601 strings in the configured zone (Pacific by default),
 -- with their UTC offset. Touches also carry at_ts (Unix seconds) for ordering.
@@ -33,6 +38,8 @@ CREATE TABLE IF NOT EXISTS crm_orgs (
     conflict_flag   INTEGER NOT NULL DEFAULT 0,     -- blocks prospect outreach; shown on every view
     conflict_note   TEXT,
     notes           TEXT,
+    zone            TEXT NOT NULL DEFAULT 'yours' CHECK (zone IN ('yours', 'client', 'public')),
+    zone_org_id     INTEGER REFERENCES crm_orgs(id),  -- the client, when zone is 'client'
     merged_into_id  INTEGER REFERENCES crm_orgs(id),
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
@@ -58,6 +65,8 @@ CREATE TABLE IF NOT EXISTS crm_people (
     notes           TEXT,
     tags            TEXT NOT NULL DEFAULT '[]',
     do_not_contact  INTEGER NOT NULL DEFAULT 0,
+    zone            TEXT NOT NULL DEFAULT 'yours' CHECK (zone IN ('yours', 'client', 'public')),
+    zone_org_id     INTEGER REFERENCES crm_orgs(id),  -- the client, when zone is 'client'
     merged_into_id  INTEGER REFERENCES crm_people(id),
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
@@ -98,31 +107,46 @@ CREATE INDEX IF NOT EXISTS crm_affiliations_org ON crm_affiliations(org_id);
 
 CREATE TABLE IF NOT EXISTS crm_relationships (
     id               INTEGER PRIMARY KEY,
-    org_id           INTEGER NOT NULL UNIQUE REFERENCES crm_orgs(id),
+    org_id           INTEGER REFERENCES crm_orgs(id),     -- a relationship is with an org...
+    person_id        INTEGER REFERENCES crm_people(id),   -- ...or with a person (an advised CEO, a referral source)
     type             TEXT NOT NULL
-                     CHECK (type IN ('sponsor', 'client', 'portfolio', 'prospect', 'relationship', 'vendor', 'channel')),
+                     CHECK (type IN ('sponsor', 'client', 'portfolio', 'prospect', 'relationship', 'vendor', 'channel',
+                                     'ceo', 'recruiter', 'advisor', 'referral')),
     tier             TEXT CHECK (tier IS NULL OR tier IN ('A', 'B', 'C', 'Pass')),
     stage            TEXT CHECK (stage IS NULL OR stage IN ('target', 'contacted', 'meeting', 'proposal', 'engaged', 'dormant')),
     cadence_days     INTEGER CHECK (cadence_days IS NULL OR cadence_days > 0),
     next_step        TEXT,
     next_step_due    TEXT,                          -- YYYY-MM-DD
     owner_org_id     INTEGER REFERENCES crm_orgs(id), -- the PE owner, for companies
+    audience         TEXT CHECK (audience IS NULL OR audience IN ('board', 'sponsor', 'ceo', 'network')),
+    referred_by_person_id INTEGER REFERENCES crm_people(id),
     qb_customer_ids  TEXT NOT NULL DEFAULT '[]',    -- QuickBooks customer IDs; billing is joined at read time
     notes            TEXT,
     created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
+    updated_at       TEXT NOT NULL,
+    CHECK ((org_id IS NULL) != (person_id IS NULL))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS crm_relationships_org ON crm_relationships(org_id) WHERE org_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS crm_relationships_person ON crm_relationships(person_id) WHERE person_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS crm_relationships_owner ON crm_relationships(owner_org_id);
 
 CREATE TABLE IF NOT EXISTS crm_org_links (
     id           INTEGER PRIMARY KEY,
     from_org_id  INTEGER NOT NULL REFERENCES crm_orgs(id),
     to_org_id    INTEGER REFERENCES crm_orgs(id),   -- null when the label names no known org
-    label        TEXT NOT NULL,
+    kind         TEXT NOT NULL DEFAULT 'other'
+                 CHECK (kind IN ('owns', 'placed_owner', 'co_invests', 'competes_with', 'refers', 'other')),
+    label        TEXT,                              -- free text, e.g. the dashboard's "linked" entry
+    start_date   TEXT,
+    end_date     TEXT,
     source       TEXT,
-    created_at   TEXT NOT NULL
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS crm_org_links_from ON crm_org_links(from_org_id);
+CREATE UNIQUE INDEX IF NOT EXISTS crm_org_links_pair ON crm_org_links(from_org_id, to_org_id, kind)
+    WHERE to_org_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS crm_org_links_label ON crm_org_links(from_org_id, kind, label)
+    WHERE to_org_id IS NULL;
 CREATE INDEX IF NOT EXISTS crm_org_links_to ON crm_org_links(to_org_id);
 
 CREATE TABLE IF NOT EXISTS crm_touches (
@@ -139,6 +163,8 @@ CREATE TABLE IF NOT EXISTS crm_touches (
     event_key   TEXT NOT NULL,                      -- one interaction; shared by its per-person rows
     via         TEXT,                               -- the address or phone the touch came through
     logged_by   TEXT,
+    zone        TEXT NOT NULL DEFAULT 'yours' CHECK (zone IN ('yours', 'client', 'public')),
+    zone_org_id INTEGER REFERENCES crm_orgs(id),
     created_at  TEXT NOT NULL,
     CHECK (person_id IS NOT NULL OR org_id IS NOT NULL)
 );
@@ -150,9 +176,85 @@ CREATE INDEX IF NOT EXISTS crm_touches_person ON crm_touches(person_id, at_ts);
 CREATE INDEX IF NOT EXISTS crm_touches_org ON crm_touches(org_id, at_ts);
 CREATE INDEX IF NOT EXISTS crm_touches_via ON crm_touches(via);
 
+CREATE TABLE IF NOT EXISTS crm_opportunities (
+    id               INTEGER PRIMARY KEY,
+    org_id           INTEGER NOT NULL REFERENCES crm_orgs(id),
+    person_id        INTEGER REFERENCES crm_people(id),   -- the buyer, when known
+    offer            TEXT NOT NULL,                 -- one of config.offers
+    stage            TEXT NOT NULL CHECK (stage IN ('identified', 'qualified', 'proposal', 'won', 'lost')),
+    value            REAL,                          -- an estimate; billing stays in QuickBooks
+    source           TEXT,                          -- one of config.opportunity_sources
+    origin_touch_id  INTEGER REFERENCES crm_touches(id),
+    opened           TEXT NOT NULL,                 -- YYYY-MM-DD
+    closed           TEXT,                          -- set when won or lost
+    notes            TEXT,
+    zone             TEXT NOT NULL DEFAULT 'yours' CHECK (zone IN ('yours', 'client', 'public')),
+    zone_org_id      INTEGER REFERENCES crm_orgs(id),
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS crm_opportunities_org ON crm_opportunities(org_id);
+
+CREATE TABLE IF NOT EXISTS crm_stage_history (
+    id              INTEGER PRIMARY KEY,
+    record_type     TEXT NOT NULL CHECK (record_type IN ('relationship', 'opportunity')),
+    record_id       INTEGER NOT NULL,
+    from_stage      TEXT,
+    to_stage        TEXT,
+    at              TEXT NOT NULL,
+    by              TEXT NOT NULL,                  -- the caller: an agent or the owner
+    cause_touch_id  INTEGER REFERENCES crm_touches(id),
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS crm_stage_history_record ON crm_stage_history(record_type, record_id);
+
+CREATE TABLE IF NOT EXISTS crm_outbound (
+    id                INTEGER PRIMARY KEY,
+    person_id         INTEGER REFERENCES crm_people(id),
+    org_id            INTEGER REFERENCES crm_orgs(id),
+    format            TEXT NOT NULL,                -- the template or draft type
+    trigger           TEXT NOT NULL CHECK (trigger IN ('cadence', 'event', 'request')),
+    trigger_ref       TEXT,                         -- e.g. the message a reply draft answers
+    agent             TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'prepared' CHECK (status IN ('prepared', 'edited', 'sent', 'not_sent')),
+    edited            INTEGER NOT NULL DEFAULT 0,   -- the owner changed it before sending (kept once sent)
+    subject           TEXT,                         -- subject line only; never the body
+    gmail_draft_id    TEXT,
+    gmail_message_id  TEXT,                         -- the draft's message ID
+    gmail_thread_id   TEXT,
+    source_ref        TEXT UNIQUE,                  -- e.g. 'drafts:<log id>' for notes from the drafting log
+    sent_touch_id     INTEGER REFERENCES crm_touches(id),
+    reply_touch_id    INTEGER REFERENCES crm_touches(id),
+    prepared_at       TEXT NOT NULL,
+    sent_at           TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    CHECK (person_id IS NOT NULL OR org_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS crm_outbound_person ON crm_outbound(person_id, prepared_at);
+CREATE INDEX IF NOT EXISTS crm_outbound_draft ON crm_outbound(gmail_draft_id);
+CREATE INDEX IF NOT EXISTS crm_outbound_message ON crm_outbound(gmail_message_id);
+CREATE INDEX IF NOT EXISTS crm_outbound_thread ON crm_outbound(gmail_thread_id);
+
+CREATE TABLE IF NOT EXISTS crm_conflicts (
+    id              INTEGER PRIMARY KEY,
+    org_id          INTEGER NOT NULL REFERENCES crm_orgs(id),
+    kind            TEXT NOT NULL CHECK (kind IN ('diligence_target', 'past_diligence_subject',
+                                                  'portfolio_competitor', 'sponsor_exclusivity', 'other')),
+    against_org_id  INTEGER REFERENCES crm_orgs(id),  -- e.g. the portfolio company it competes with
+    blocks          TEXT NOT NULL DEFAULT 'outreach' CHECK (blocks IN ('outreach', 'offers', 'all')),
+    until           TEXT,                           -- YYYY-MM-DD; open-ended when null
+    note            TEXT,
+    source          TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS crm_conflicts_key ON crm_conflicts(org_id, kind, IFNULL(against_org_id, 0));
+CREATE INDEX IF NOT EXISTS crm_conflicts_against ON crm_conflicts(against_org_id);
+
 CREATE TABLE IF NOT EXISTS crm_sources (
     id           INTEGER PRIMARY KEY,
-    record_type  TEXT NOT NULL,                     -- org, person, affiliation, relationship, touch
+    record_type  TEXT NOT NULL,                     -- org, person, affiliation, relationship, touch, outbound
     record_id    INTEGER NOT NULL,
     field        TEXT NOT NULL DEFAULT '',          -- '' for the whole record
     source       TEXT NOT NULL,

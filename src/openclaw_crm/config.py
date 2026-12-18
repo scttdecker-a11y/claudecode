@@ -20,8 +20,21 @@ DEFAULT_CADENCE_DAYS = {
     "portfolio": None,
     "vendor": None,
     "channel": None,
+    # Person-level relationships (the relationship log) default to the relationship cadence.
+    "ceo": 90,
+    "recruiter": 90,
+    "advisor": 90,
+    "referral": 90,
 }
 PROSPECT_AB_CADENCE_DAYS = 90
+
+# How often the communications desk may send a scheduled note, by audience (pending the owner's approval
+# in the agent plan): boards and sponsors monthly, advised CEOs every two weeks, the wider network quarterly.
+DEFAULT_AUDIENCE_CADENCE_DAYS = {"board": 30, "sponsor": 30, "ceo": 14, "network": 90}
+
+DEFAULT_OFFERS = ["diligence", "retainer", "diagnostic", "packaged_offering", "deployed_agents",
+                  "intelligence_subscription", "operators_bench", "affiliate"]
+DEFAULT_OPPORTUNITY_SOURCES = ["inbound", "warm_intro", "sponsor_note", "thesis_match", "referral"]
 
 
 def _split(value: str | None) -> list[str]:
@@ -51,6 +64,20 @@ class Config:
     providers: dict = field(default_factory=dict)          # job name -> "module:function" record source
     messages_chat_db: str = "~/Library/Messages/chat.db"
     addressbook_dir: str = "~/Library/Application Support/AddressBook"
+    # Outreach rules (crm_can_contact).
+    comms_cap_days: int = 14                 # at most one unrequested note per person in this many days
+    audience_cadence_days: dict = field(default_factory=lambda: dict(DEFAULT_AUDIENCE_CADENCE_DAYS))
+    never_draft_boards_and_sponsors: bool = True   # the drafting rule; the agent plan may amend it
+    never_draft_topics: list[str] = field(default_factory=lambda: ["compensation", "hiring"])
+    never_draft_tag: str = "never_draft"     # a person or org tagged this is never drafted to
+    # Opportunities and attribution.
+    offers: list[str] = field(default_factory=lambda: list(DEFAULT_OFFERS))
+    opportunity_sources: list[str] = field(default_factory=lambda: list(DEFAULT_OPPORTUNITY_SOURCES))
+    attribution_window_days: int = 60        # how long after a note a meeting or opportunity counts for it
+    drafts_agent: str = "drafting-task"      # the agent named on notes read from the drafting log
+    # Callers: name -> {tools, zones, clients}. See access.py.
+    callers: dict = field(default_factory=dict)
+    require_registration: bool = False
 
     @classmethod
     def load(cls, path: str | os.PathLike | None = None) -> "Config":
@@ -82,8 +109,8 @@ class Config:
 
     def _apply(self, data: dict) -> None:
         for key, value in data.items():
-            if key == "cadence_days" and isinstance(value, dict):
-                self.cadence_days.update(value)
+            if key in ("cadence_days", "audience_cadence_days") and isinstance(value, dict):
+                getattr(self, key).update(value)
             elif key in ("db_path", "ie_db_path") and value:
                 setattr(self, key, Path(os.path.expanduser(value)))
             elif hasattr(self, key):

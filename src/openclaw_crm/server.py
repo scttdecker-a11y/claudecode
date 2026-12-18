@@ -2,6 +2,9 @@
 
     from openclaw_crm.tools import register
     register(mcp)            # mcp is openclaw-ie's MCPServer / FastMCP instance
+
+Run one server per agent with ``crm serve --caller NAME`` to pin who it acts as: the registry in
+crm.toml then decides its tools and data zones whatever caller a tool call claims.
 """
 
 from __future__ import annotations
@@ -21,8 +24,8 @@ def build_server(crm: CRM | None = None):
     return server
 
 
-def main(transport: str = "stdio", **kwargs) -> None:
-    build_server().run(transport=transport, **kwargs)
+def main(transport: str = "stdio", caller: str | None = None, **kwargs) -> None:
+    build_server(CRM(pinned_caller=caller)).run(transport=transport, **kwargs)
 
 
 if __name__ == "__main__":

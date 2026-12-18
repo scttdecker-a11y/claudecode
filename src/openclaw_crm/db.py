@@ -19,7 +19,10 @@ from typing import Any, Iterator
 
 from . import timeutil
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+# Steps that bring an older database up to SCHEMA_VERSION: {from_version: function(conn)}.
+# Version 1 came from the first build, which was never deployed; it is rebuilt, not migrated.
+MIGRATIONS: dict[int, Any] = {}
 
 JSON_COLUMNS = {"aliases", "tags", "billing_emails", "qb_customer_ids", "evidence"}
 # Bookkeeping tables whose writes are not logged as data changes.
@@ -65,7 +68,25 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def schema_version(conn: sqlite3.Connection) -> int | None:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'crm_meta'").fetchone():
+        return None
+    row = conn.execute("SELECT value FROM crm_meta WHERE key = 'schema_version'").fetchone()
+    return int(row[0]) if row else None
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
+    version = schema_version(conn)
+    target = int(SCHEMA_VERSION)
+    while version is not None and version < target:
+        step = MIGRATIONS.get(version)
+        if step is None:
+            raise CRMError(f"this database has schema version {version}, from an earlier build that has no "
+                           f"migration to version {target}. Move the file aside and rebuild it with "
+                           f"`crm init`, the imports and the sync jobs.")
+        step(conn)
+        version += 1
+        conn.execute("UPDATE crm_meta SET value = ? WHERE key = 'schema_version'", (str(version),))
     sql = resources.files("openclaw_crm").joinpath("schema.sql").read_text()
     conn.executescript(sql)
     conn.execute(
@@ -115,15 +136,16 @@ class Tx:
     """One transaction and one change-log batch."""
 
     def __init__(self, conn: sqlite3.Connection, caller: str, tool: str, *,
-                 is_human: bool = False, dry_run: bool = False, crm=None):
+                 is_human: bool = False, dry_run: bool = False, crm=None, access=None):
         if not caller or not str(caller).strip():
-            raise Invalid("caller is required: say who is making the change, e.g. 'daily-brief', 'maya' or the owner's name")
+            raise Invalid("caller is required: say who is making the change, e.g. 'daily-brief', 'assistant' or the owner's name")
         self.conn = conn
         self.caller = str(caller).strip()
         self.tool = tool
         self.is_human = is_human
         self.dry_run = dry_run
         self.crm = crm  # the CRM service object (config, entity index)
+        self.access = access  # access.Access, or None for no zone checks (the owner, sync jobs, undo)
         self.batch_id = uuid.uuid4().hex[:16]
         self.root_batch_id = self.batch_id
         self.change_count = 0
@@ -197,9 +219,14 @@ class Tx:
              json.dumps(after, ensure_ascii=False) if after is not None else None),
         )
 
+    def _check_zone(self, table: str, row: dict | None) -> None:
+        if self.access is not None and row is not None:
+            self.access.check_row(table, row)
+
     def insert(self, table: str, values: dict, *, row_id: int | None = None) -> int:
         cols = table_columns(self.conn, table)
         values = {k: _encode(k, v) for k, v in values.items() if k in cols}
+        self._check_zone(table, values)
         stamp = timeutil.now_iso()
         for f in TIMESTAMP_FIELDS:
             if f in cols and not values.get(f):
@@ -220,7 +247,10 @@ class Tx:
         current = _raw(self.conn.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,)).fetchone())
         if current is None:
             raise NotFound(f"{table} {row_id} not found")
+        self._check_zone(table, current)
         values = {k: _encode(k, v) for k, v in values.items() if k in cols and k != "id"}
+        if "zone" in values or "zone_org_id" in values:
+            self._check_zone(table, {**current, **values})
         changed = {k: v for k, v in values.items() if current.get(k) != v}
         if not changed:
             return False
@@ -236,6 +266,7 @@ class Tx:
         current = _raw(self.conn.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,)).fetchone())
         if current is None:
             return
+        self._check_zone(table, current)
         self.conn.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
         self._log("delete", table, row_id, current, None)
 
@@ -284,6 +315,10 @@ def undo_batch(conn: sqlite3.Connection, batch_id: str, caller: str, *, is_human
     ).fetchall()
     if not rows:
         raise NotFound(f"no changes to undo in batch {batch_id}")
+    if not is_human:
+        others = sorted({r["caller"] for r in rows if r["caller"] != caller})
+        if others:
+            raise PermissionDenied(f"batch {batch_id} was made by {others}; only that caller or the owner can undo it")
     tx = Tx(conn, caller, "undo", is_human=is_human)
     tx.begin()
     try:

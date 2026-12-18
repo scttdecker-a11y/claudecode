@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run one CRM sync job and append its JSON result to a log. Used by the launchd agents.
-# Usage: crm-sync.sh <job>     (mail | calendar | fireflies | messages | quickbooks | openclaw)
+# Usage: crm-sync.sh <job>     (mail | calendar | drafts | fireflies | messages | quickbooks | openclaw)
 set -eu
 CRM_HOME="${CRM_HOME:-$HOME/openclaw-crm}"
 cd "$CRM_HOME"

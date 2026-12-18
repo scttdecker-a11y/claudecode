@@ -23,7 +23,8 @@ def _json_arg(text: str | None):
     return json.loads(text) if text else None
 
 
-def acceptance_checks(crm: CRM, *, expect_dashboard_orgs: int | None = None, top_n: int = 20) -> dict:
+def acceptance_checks(crm: CRM, *, expect_dashboard_orgs: int | None = None, expect_contacts: int | None = None,
+                      top_n: int = 20) -> dict:
     """Checks from the build brief that need no outside data."""
     from . import identity as ident
     conn = crm.conn
@@ -67,9 +68,46 @@ def acceptance_checks(crm: CRM, *, expect_dashboard_orgs: int | None = None, top
         item["expected"] = expect_dashboard_orgs
     checks.append(item)
 
+    # Relationship log imported as person-level relationships with cadence and follow-up dates.
+    n = conn.execute("SELECT COUNT(DISTINCT s.source_ref) FROM crm_sources s JOIN crm_people p ON p.id = s.record_id "
+                     "WHERE s.record_type = 'person' AND s.source = 'dashboard' AND s.source_ref LIKE 'contacts/%' "
+                     "AND p.merged_into_id IS NULL").fetchone()[0]
+    rels = conn.execute("SELECT COUNT(*) AS n, SUM(cadence_days IS NULL) AS no_cadence FROM crm_relationships "
+                        "WHERE person_id IS NOT NULL").fetchone()
+    item = {"check": "relationship log exists as person-level relationships", "contacts_docs_seen": n,
+            "person_relationships": rels["n"], "without_cadence": rels["no_cadence"] or 0}
+    if expect_contacts is not None:
+        item["ok"] = n >= expect_contacts and rels["n"] >= expect_contacts and not rels["no_cadence"]
+        item["expected"] = expect_contacts
+    checks.append(item)
+
+    # Every relationship and opportunity has a stage history entry for its current stage.
+    gaps = conn.execute(
+        "SELECT COUNT(*) FROM crm_opportunities o WHERE NOT EXISTS (SELECT 1 FROM crm_stage_history h "
+        "WHERE h.record_type = 'opportunity' AND h.record_id = o.id AND h.to_stage = o.stage)").fetchone()[0]
+    checks.append({"check": "opportunity stages have history", "ok": gaps == 0, "missing": gaps})
+
     checks.append({"check": "open review items", "count": conn.execute(
         "SELECT COUNT(*) FROM crm_review_queue WHERE status = 'open'").fetchone()[0]})
     return {"ok": all(c.get("ok", True) for c in checks), "checks": checks}
+
+
+def export_messages(config, out_path: str, days: int = 7) -> dict:
+    """On the Mac: write the last ``days`` of Apple Messages daily rollups (metadata only) as JSONL, for
+    ``crm sync messages --input`` on whichever host runs the CRM. Re-exporting a day is harmless."""
+    from datetime import timedelta
+    from pathlib import Path
+
+    from . import timeutil
+    from .sync.apple import AppleMessagesProvider
+    records, _ = AppleMessagesProvider.from_config(config).fetch(None)
+    since = (timeutil.today() - timedelta(days=max(1, days))).isoformat()
+    kept = [r for r in records if r["date"] >= since]
+    path = Path(out_path).expanduser()
+    with path.open("w", encoding="utf-8") as f:
+        for r in kept:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return {"path": str(path), "records": len(kept), "since": since}
 
 
 def openclaw_describe(crm: CRM) -> dict:
@@ -104,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("stats", help="row counts")
     s = sub.add_parser("serve", help="run the MCP server")
     s.add_argument("--transport", default="stdio", choices=["stdio", "streamable-http", "sse"])
+    s.add_argument("--caller", dest="pin", metavar="NAME",
+                   help="pin every tool call to this caller (one server per agent)")
 
     s = sub.add_parser("search")
     s.add_argument("query", nargs="?")
@@ -121,8 +161,22 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--as-of")
     s = sub.add_parser("pipeline")
     s.add_argument("--type")
-    s = sub.add_parser("snapshot", help="dashboard partner documents")
-    s.add_argument("--types", help="comma list, default sponsor,client,relationship")
+    s = sub.add_parser("snapshot", help="dashboard documents (partners or the contacts relationship log)")
+    s.add_argument("--collection", default="partners", choices=["partners", "contacts"])
+    s.add_argument("--types", help="comma list; partners default sponsor,client,relationship")
+    s = sub.add_parser("can-contact", help="may an agent send this person an unrequested note now?")
+    s.add_argument("person", help="person id or email")
+    s.add_argument("--agent")
+    s.add_argument("--trigger", default="event", choices=["cadence", "event", "request"])
+    s.add_argument("--topic")
+    s = sub.add_parser("paths", help="warm paths to a person or org")
+    s.add_argument("ref", help="person id or email, or org:<id|name|domain>")
+    s = sub.add_parser("attribution", help="what prepared notes led to")
+    s.add_argument("--start")
+    s.add_argument("--end")
+    s.add_argument("--agent")
+    s.add_argument("--format")
+    s.add_argument("--detail", action="store_true")
 
     s = sub.add_parser("import", help="bulk import (dry run unless --apply)")
     s.add_argument("format", choices=importers.FORMATS)
@@ -151,7 +205,11 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("check", help="acceptance checks")
     s.add_argument("--expect-dashboard-orgs", type=int)
+    s.add_argument("--expect-contacts", type=int, help="number of relationship-log documents imported")
     sub.add_parser("openclaw-describe", help="print ie.db's relevant table schemas")
+    s = sub.add_parser("export-messages", help="on the Mac: Apple Messages rollups as JSONL for another host")
+    s.add_argument("out")
+    s.add_argument("--days", type=int, default=7)
 
     args = ap.parse_args(argv)
     from .config import Config
@@ -160,9 +218,13 @@ def main(argv: list[str] | None = None) -> int:
         from pathlib import Path
         config.db_path = Path(args.db)
 
+    if args.cmd == "export-messages":
+        _print(export_messages(config, args.out, args.days))
+        return 0
+
     if args.cmd == "serve":
         from .server import build_server
-        build_server(CRM(config)).run(transport=args.transport)
+        build_server(CRM(config, pinned_caller=args.pin)).run(transport=args.transport)
         return 0
 
     crm = CRM(config)
@@ -197,7 +259,29 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "pipeline":
             _print(queries.pipeline(conn, rel_type=args.type))
         elif args.cmd == "snapshot":
-            _print(queries.dashboard_snapshot(conn, types=args.types.split(",") if args.types else None))
+            _print(queries.dashboard_snapshot(conn, collection=args.collection,
+                                              types=args.types.split(",") if args.types else None))
+        elif args.cmd == "can-contact":
+            from . import outreach
+            ref = args.person
+            pid = queries.resolve_person_id(conn, **({"person_id": int(ref)} if ref.isdigit() else {"email": ref}))
+            _print(outreach.can_contact(conn, config, person_id=pid, agent=args.agent, trigger=args.trigger,
+                                        topic=args.topic))
+        elif args.cmd == "paths":
+            from . import outreach
+            ref = args.ref
+            if ref.startswith("org:"):
+                ref = ref[4:]
+                kw = {"org_id": int(ref)} if ref.isdigit() else (
+                    {"domain": ref} if "." in ref and " " not in ref else {"name": ref})
+                _print(outreach.paths(conn, org_id=queries.resolve_org_id(conn, **kw)))
+            else:
+                pid = queries.resolve_person_id(conn, **({"person_id": int(ref)} if ref.isdigit() else {"email": ref}))
+                _print(outreach.paths(conn, person_id=pid))
+        elif args.cmd == "attribution":
+            from . import outreach
+            _print(outreach.attribution(conn, config, start=args.start, end=args.end, agent=args.agent,
+                                        format=args.format, detail=args.detail))
         elif args.cmd == "import":
             rows = importers.load_rows(path=args.path)
             _print(importers.run_import(crm, args.format, rows, caller=args.caller, dry_run=not args.apply,
@@ -221,7 +305,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _print(queries.recent_batches(conn))
         elif args.cmd == "check":
-            _print(acceptance_checks(crm, expect_dashboard_orgs=args.expect_dashboard_orgs))
+            _print(acceptance_checks(crm, expect_dashboard_orgs=args.expect_dashboard_orgs,
+                                     expect_contacts=args.expect_contacts))
         elif args.cmd == "openclaw-describe":
             _print(openclaw_describe(crm))
     except CRMError as exc:
