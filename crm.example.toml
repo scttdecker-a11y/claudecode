@@ -1,0 +1,84 @@
+# Copy to crm.toml (git-ignored) and fill in. Environment variables override these.
+
+[crm]
+db_path = "~/openclaw/data/crm.db"          # next to ie.db, backed up with it
+ie_db_path = "~/openclaw/data/ie.db"        # read-only: entity links and the backfill
+tz = "America/Los_Angeles"
+
+owner_emails = ["you@yourfirm.example"]     # your own addresses: direction, never a person
+internal_domains = ["yourfirm.example"]     # never an org to track
+excluded_accounts = []                      # mailboxes whose mail is ignored
+human_callers = ["yourname"]                # callers treated as you (may edit do_not_contact people)
+
+mail_max_participants = 12                  # bigger messages count only the sender
+calendar_max_attendees = 25
+meeting_dedupe_minutes = 30
+quickbooks_skip_customers = ["Sample Customer"]
+
+messages_chat_db = "~/Library/Messages/chat.db"
+addressbook_dir = "~/Library/Application Support/AddressBook"
+
+# Outreach rules (crm_can_contact). Logging a note is never refused; preparing one should be checked first.
+comms_cap_days = 14                         # at most one unrequested note per person in this many days
+never_draft_boards_and_sponsors = true      # the drafting rule; set false only once it is amended
+never_draft_topics = ["compensation", "hiring"]
+never_draft_tag = "never_draft"             # tag a person or org with this to keep agents off them
+attribution_window_days = 60                # how long after a note a meeting or opportunity counts for it
+drafts_agent = "drafting-task"              # the agent named on notes read from the drafting log
+require_registration = false                # true: callers missing from [crm.callers] get no tools
+
+[crm.cadence_days]                          # defaults when a relationship is created
+sponsor = 14
+client = 60
+relationship = 90
+ceo = 90                                    # person-level types (advised CEOs, recruiters, advisors, referrals)
+
+[crm.audience_cadence_days]                 # scheduled notes per audience (trigger "cadence")
+board = 30
+sponsor = 30
+ceo = 14
+network = 90
+
+# The caller registry: which tools each agent may use and which data zones it sees. The owner
+# (human_callers) and the sync jobs see everything. Client-zone records go only to callers listed
+# for that client. Run one server per agent with `crm serve --caller NAME` to pin its name.
+[crm.callers.prospect-tracker]
+tools = ["crm_search", "crm_get_org", "crm_get_person", "crm_due", "crm_paths", "crm_can_contact",
+         "crm_log_outbound", "crm_set_relationship", "crm_set_opportunity"]
+zones = ["yours", "public"]
+
+# [crm.callers.diligence-agent]
+# tools = ["*"]
+# zones = ["yours", "public", "client"]
+# clients = ["Example Capital"]             # org names or ids; ["*"] for every client
+
+# [crm.callers.agent-operator]              # a part-time operator: no client zone unless granted
+# tools = ["crm_search", "crm_get_org", "crm_get_person", "crm_attribution"]
+# zones = ["yours", "public"]
+
+[crm.providers]                             # record sources: "module:function(cursor, config)"
+# mail = "openclaw.ingest.gmail:records_for_crm"
+# calendar = "openclaw.ingest.calendar:records_for_crm"
+# fireflies = "openclaw.ingest.fireflies:records_for_crm"
+# quickbooks = "openclaw.ingest.quickbooks:records_for_crm"
+# drafts = "openclaw.ingest.drafts:records_for_crm"     # drafting log + Gmail drafts, sent mail, replies
+
+# Column overrides for ie.db, if `crm openclaw-describe` shows other names.
+# [crm.openclaw_columns.engagement_observations]
+# observed_at = "seen_at"
+
+[page]                                      # the CRM page on claude.ai that `crm export-page` feeds
+artifact = ""                               # its link; the scheduled refresh task reads it here
+
+[ui]                                        # how `crm ui` looks; every key is optional
+# name = "Your Firm"                        # the sidebar and the tab title ("Your Firm CRM")
+# mark = "Y"                                # up to three letters in the sidebar mark and the tab icon
+# logo = "~/crm/logo.png"                   # or a logo file instead (.png, .jpg, .webp, .gif, .svg; under 1 MB)
+# accent = "#4f46e5"                        # buttons, links, selection (#rrggbb)
+# accent_2 = "#b45309"                      # a second brand colour: the mark's rule, the current page's edge
+# background = "#f6f6f8"                    # light theme surfaces and text; dark mode keeps its own,
+# paper = "#ffffff"                         #   tinted with ink, and a lighter accent
+# ink = "#1b1b21"
+# muted = "#62626e"
+# line = "#e4e4e9"
+# heading_font = "Georgia, \"Times New Roman\", serif"

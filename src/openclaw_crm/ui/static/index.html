@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>CRM</title>
+<link rel="stylesheet" href="/static/app.css">
+<script type="module" src="/static/main.js"></script>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" aria-label="Main">
+    <div class="brand"><span class="brand-mark" id="brand-mark" aria-hidden="true">C</span><span class="brand-name" id="brand-name">CRM</span></div>
+    <button class="search-trigger" type="button" id="open-palette">
+      <span class="search-trigger-label">Search or jump to…</span><kbd>⌘K</kbd>
+    </button>
+    <nav class="nav" id="nav">
+      <a href="#/home" data-route="home" data-icon="home">Today<span class="nav-badge" id="badge-due" hidden></span></a>
+      <a href="#/companies" data-route="companies" data-icon="building">Companies</a>
+      <a href="#/people" data-route="people" data-icon="user">People</a>
+      <a href="#/pipeline" data-route="pipeline" data-icon="kanban">Pipeline</a>
+      <a href="#/deals" data-route="deals" data-icon="dollar">Opportunities</a>
+      <a href="#/network" data-route="network" data-icon="network">Network</a>
+      <div class="nav-section">Upkeep</div>
+      <a href="#/review" data-route="review" data-icon="merge">Review queue<span class="nav-badge muted" id="badge-review" hidden></span></a>
+      <a href="#/changes" data-route="changes" data-icon="history">Changes</a>
+    </nav>
+    <div class="sidebar-foot" id="whoami"></div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <div class="crumbs" id="crumbs"></div>
+      <div class="topbar-actions">
+        <div class="menu-wrap">
+          <button class="btn btn-primary" type="button" id="new-btn" aria-haspopup="menu" aria-expanded="false">New</button>
+          <div class="menu" id="new-menu" role="menu" hidden>
+            <button type="button" role="menuitem" data-new="touch">Log a touch</button>
+            <button type="button" role="menuitem" data-new="company">Company</button>
+            <button type="button" role="menuitem" data-new="person">Person</button>
+            <button type="button" role="menuitem" data-new="opportunity">Opportunity</button>
+          </div>
+        </div>
+      </div>
+    </header>
+    <main class="main" id="main" tabindex="-1"></main>
+  </div>
+</div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<noscript>The CRM needs JavaScript.</noscript>
+</body>
+</html>
