@@ -286,6 +286,12 @@ a link to open it. It is laid out like the familiar sales CRMs:
 - **Pipeline:** relationships as cards grouped by stage, type or tier; drag a card to change it. A red
   edge means a relationship is past its cadence.
 - **Opportunities:** a board by stage with the value in each column; drag to move a sale along.
+- **Network:** the relationship map. Every firm and person with a map group, placed around you by group
+  and sized by meetings and sent email, with lines to you for those in touch within 60 days and the ties
+  between firms (backing, diligence, service, board and so on). Filter by group, recency or name; click a
+  circle for its counts, ties, people and recent subjects, with a link to its record page. Below it, each
+  group's active, recent and dormant share and a table of everyone on the map. Record pages with a group
+  have a Map button. Logos show when `--logos` names the file `crm map-logos` writes (image data URLs only).
 - **Review queue** (same, moved firms, different) and **Changes**, where any batch can be undone.
 - ⌘K (or /) searches companies and people and runs commands; every change shows a toast with Undo.
 
@@ -301,6 +307,7 @@ mac-mini`, then open the printed link.
 
 ```bash
 crm ui --open                 # or: crm ui --port 8800 --caller assistant (an agent's view)
+crm ui --logos ~/crm/logos.json   # the network page with the map's logos
 ```
 
 ## Guardrails

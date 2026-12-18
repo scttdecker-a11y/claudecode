@@ -7,7 +7,7 @@ import pytest
 
 from openclaw_crm import CRM, core
 from openclaw_crm.db import Invalid
-from openclaw_crm.ui.server import UIServer, serve_in_thread
+from openclaw_crm.ui.server import UIServer, clean_logos, load_logos, serve_in_thread
 
 TOKEN = "test-token-123"
 
@@ -186,6 +186,40 @@ def test_a_restricted_caller_sees_only_its_zones(config, seeded):
         srv.shutdown()
         srv.server_close()
         crm2.close()
+
+
+PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
+def test_the_network_map_and_its_logos(crm, seeded, tmp_path):
+    with crm.write("owner", "test") as tx:
+        core.set_category(tx, "inv", "Backers", sort=0)
+        core.set_category(tx, "co", "Builders", sort=1)
+        core.upsert_org(tx, org_id=seeded["harbor"], category="inv")
+        core.upsert_org(tx, org_id=seeded["keel"], category="co")
+        core.add_org_link(tx, seeded["harbor"], seeded["keel"], kind="owns", label="Majority")
+    logos = {"harbor.example": PNG, "keel.example": "javascript:alert(1)", "other.example": PNG,
+             "bad.example": "data:text/html;base64,PHA+aGk8L3A+"}
+    srv = UIServer(crm, "owner", port=0, token=TOKEN, logos=logos)
+    serve_in_thread(srv)
+    try:
+        net = api(srv, "network")
+        firms = {f["name"]: f for f in net["firms"]}
+        assert set(firms) == {"Harbor Capital", "Keel Software"}
+        assert firms["Keel Software"]["meetings"] == 1 and firms["Keel Software"]["people"] == 1
+        assert firms["Harbor Capital"]["category_label"] == "Backers"
+        assert [p["name"] for p in net["people"]] == ["Dana Reyes"] and "email" not in net["people"][0]
+        assert net["links"][0]["code"] == "backs" and net["links"][0]["label"] == "Majority"
+        assert net["logos"] == {"harbor.example": PNG}  # unsafe URLs and domains off the map are left out
+        assert api(srv, "org", {"id": seeded["harbor"]})["org"]["category"] == "inv"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert clean_logos({"rows": [{"domain": " Harbor.Example ", "logo": PNG}, {"domain": "x.example", "logo": 3}]}) \
+        == {"harbor.example": PNG}
+    f = tmp_path / "logos.json"
+    f.write_text(json.dumps({"rows": [{"domain": "keel.example", "logo": PNG + "<svg>"}]}))
+    assert load_logos(f) == {} and load_logos(None) == {}
 
 
 def test_listens_on_this_machine_only(crm):

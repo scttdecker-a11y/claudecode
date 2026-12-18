@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import sys
@@ -40,6 +41,9 @@ MAX_BODY = 1 << 20
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
+# A logo is shown only as a base64 data URL of an image type a browser draws without running anything.
+LOGO = re.compile(r"data:image/(png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=]+")
+
 # The tools the UI may call by name. crm_import and the snapshot are left to the CLI and agents.
 WRITE_TOOLS = ("crm_upsert_org", "crm_upsert_person", "crm_log_touch", "crm_set_relationship",
                "crm_set_opportunity", "crm_set_conflict", "crm_review_queue", "crm_undo")
@@ -48,15 +52,16 @@ WRITE_TOOLS = ("crm_upsert_org", "crm_upsert_person", "crm_log_touch", "crm_set_
 class UI:
     """The API behind the page: named reads, and the write tools, all as one caller."""
 
-    def __init__(self, crm: CRM, caller: str):
+    def __init__(self, crm: CRM, caller: str, logos: dict[str, str] | None = None):
         self.crm = crm
         self.caller = caller
         self.access = crm.access_for(caller)
+        self.logos = clean_logos(logos)
         self.tools = {fn.__name__: fn for fn, _ in build_tools(crm)}
         self.reads = {"boot": self.boot, "home": self.home, "orgs": self.orgs, "people": self.people,
                       "org": self.org, "person": self.person, "pipeline": self.pipeline,
                       "opportunities": self.opportunities, "review": self.review, "changes": self.changes,
-                      "search": self.search}
+                      "search": self.search, "network": self.network}
 
     def call(self, name: str, args: dict[str, Any]) -> Any:
         if name in self.reads:
@@ -143,6 +148,33 @@ class UI:
         if not (q or "").strip():
             return {"count": 0, "results": []}
         return self.tools["crm_search"](query=q.strip(), record_type=record_type, limit=limit, caller=self.caller)
+
+    def network(self) -> dict:
+        """The network map: firms and people with a group, their people and the ties between them, plus
+        the logos (from --logos) of the domains on it."""
+        out = self._query(queries.network_rows)
+        domains = {f["domain"].lower() for f in out["firms"] if f.get("domain")}
+        out["logos"] = {d: self.logos[d] for d in sorted(domains) if d in self.logos}
+        return out
+
+
+def clean_logos(logos) -> dict[str, str]:
+    """{domain: data URL}, keeping only image data URLs LOGO allows. Takes a dict, or the {rows: [{domain,
+    logo}]} file `crm map-logos` writes."""
+    if isinstance(logos, dict) and isinstance(logos.get("rows"), list):
+        logos = {r.get("domain"): r.get("logo") for r in logos["rows"] if isinstance(r, dict)}
+    out = {}
+    for dom, url in (logos or {}).items() if isinstance(logos, dict) else ():
+        if isinstance(dom, str) and dom.strip() and isinstance(url, str) and LOGO.fullmatch(url):
+            out[dom.strip().lower()] = url
+    return out
+
+
+def load_logos(path: str | Path | None) -> dict[str, str]:
+    """Read a `crm map-logos` file; a missing path gives no logos."""
+    if not path:
+        return {}
+    return clean_logos(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))
 
 
 def _status_of(exc: Exception) -> HTTPStatus:
@@ -282,7 +314,7 @@ class UIServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, crm: CRM, caller: str, *, host: str = "127.0.0.1", port: int = 8765,
-                 token: str | None = None, verbose: bool = False):
+                 token: str | None = None, verbose: bool = False, logos: dict[str, str] | None = None):
         if host not in LOOPBACK:
             raise Invalid("crm ui listens on this machine only (127.0.0.1); forward the port over SSH to "
                           "use it from another computer")
@@ -290,7 +322,7 @@ class UIServer(ThreadingHTTPServer):
             import socket
             self.address_family = socket.AF_INET6
         super().__init__((host, port), Handler)
-        self.ui = UI(crm, caller)
+        self.ui = UI(crm, caller, logos)
         self.token = token or secrets.token_urlsafe(24)
         self.cookie_name = f"crm_ui_{self.server_address[1]}"
         self.verbose = verbose
@@ -308,4 +340,4 @@ def serve_in_thread(server: UIServer) -> threading.Thread:
     return t
 
 
-__all__ = ["UI", "UIServer", "WRITE_TOOLS", "serve_in_thread"]
+__all__ = ["UI", "UIServer", "WRITE_TOOLS", "clean_logos", "load_logos", "serve_in_thread"]

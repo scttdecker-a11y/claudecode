@@ -1,6 +1,7 @@
 // The shell: boot, router, sidebar badges, the New menu and the ⌘K command palette.
 import { $, $$, api, avatar, emptyState, h, icon, label, skeleton, state, toast } from './core.js';
 import * as F from './forms.js';
+import { network } from './network.js';
 import * as V from './views.js';
 
 const ROUTES = [
@@ -9,6 +10,7 @@ const ROUTES = [
   [/^#\/people$/, V.people, 'people'],
   [/^#\/pipeline$/, V.pipeline, 'pipeline'],
   [/^#\/deals$/, V.deals, 'deals'],
+  [/^#\/network(?:\/((?:org|person)-\d+))?$/, network, 'network'],
   [/^#\/review$/, V.review, 'review'],
   [/^#\/changes$/, V.changes, 'changes'],
   [/^#\/org\/(\d+)$/, V.org, 'companies'],
@@ -112,6 +114,7 @@ const COMMANDS = [
   { t: 'People', s: 'Go to', icon: 'user', run: () => { location.hash = '#/people'; } },
   { t: 'Pipeline', s: 'Go to', icon: 'kanban', run: () => { location.hash = '#/pipeline'; } },
   { t: 'Opportunities', s: 'Go to', icon: 'dollar', run: () => { location.hash = '#/deals'; } },
+  { t: 'Network', s: 'Go to', icon: 'network', run: () => { location.hash = '#/network'; } },
   { t: 'Review queue', s: 'Go to', icon: 'merge', run: () => { location.hash = '#/review'; } },
   { t: 'Changes', s: 'Go to', icon: 'history', run: () => { location.hash = '#/changes'; } },
   { t: 'Log a touch', s: 'Action', icon: 'call', run: () => F.logTouch() },

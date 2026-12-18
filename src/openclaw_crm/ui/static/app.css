@@ -391,3 +391,85 @@ table.grid td .ellipsis { display: inline-block; max-width: 280px; vertical-alig
 .tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toolbar .check .select { margin-left: 6px; }
 .board-wrap .page-head .sub { color: var(--muted); margin-top: 3px; }
+
+/* ---------- network ---------- */
+/* Map groups: eight hues in a fixed order (stepped for each theme), then two neutrals. */
+:root {
+  --g0: #257de0; --g1: #f47230; --g2: #00b894; --g3: #f2a600; --g4: #ee7fac;
+  --g5: #008a17; --g6: #6a4ce2; --g7: #ec4647; --g8: #7d7d88; --g9: #b4b4be;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --g0: #338ced; --g1: #e76624; --g2: #00a888; --g3: #d28e05; --g4: #e24d8b;
+    --g5: #0aac23; --g6: #9887ef; --g7: #eb6263; --g8: #8c8c96; --g9: #5c5c66;
+  }
+}
+.gdot { flex: none; display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
+.kpi-btn { text-align: left; cursor: pointer; font: inherit; color: inherit; }
+.kpi-btn:hover { border-color: var(--faint); }
+.kpi-btn[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.net-chips { margin: -2px 0 14px; }
+.net-chip { padding: 0 10px 0 9px; }
+.net-chip .faint { font-variant-numeric: tabular-nums; }
+.net-chip[aria-pressed="true"] .faint { color: inherit; opacity: .75; }
+.net-grid { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 16px; align-items: start; margin-bottom: 16px; }
+.net-grid > .col-right { position: sticky; top: 0; max-height: calc(100vh - 52px - 24px); overflow: auto; border-radius: var(--radius-lg); }
+.net-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); column-gap: 28px; }
+.net-map-card .card-head { padding-bottom: 4px; }
+.net-map-card .card-head .faint { font-size: 12px; }
+.net-map { position: relative; min-height: 440px; }
+.net-svg { display: block; }
+.net-bg { fill: transparent; }
+.net-spoke { stroke: var(--line); stroke-width: 1; }
+.net-you { fill: var(--text); }
+.net-you-t { fill: var(--panel); font-weight: 650; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+.net-link { fill: none; stroke: var(--muted); }
+.net-node { cursor: pointer; }
+.net-ring { fill: none; }
+.net-ini { fill: var(--muted); font-weight: 650; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+.net-labels { pointer-events: none; }
+.net-lbl { font-size: 11.5px; font-weight: 600; fill: var(--text); paint-order: stroke; stroke: var(--panel); stroke-width: 3.5px; stroke-linejoin: round; }
+.net-tip { position: absolute; z-index: 5; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-md); padding: 7px 10px; font-size: 12px; line-height: 1.45; max-width: 280px; }
+.net-tip .t { font-weight: 650; font-size: 12.5px; }
+.net-tip .s { color: var(--muted); }
+.net-key { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 10px 14px 12px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--line-2); }
+.net-key > span { display: inline-flex; align-items: center; gap: 6px; }
+.net-sample { flex: none; stroke: var(--muted); }
+.linkbtn { border: 0; background: none; padding: 0; color: inherit; font-weight: 600; cursor: pointer; text-align: left; }
+.linkbtn:hover { text-decoration: underline; }
+.net-top { list-style: none; margin: 0; padding: 0; }
+.net-top li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 3px 10px; padding: 6px 0; }
+.net-top .linkbtn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.net-top .v { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.net-track { grid-column: 1 / -1; height: 6px; border-radius: 3px; background: var(--gray-soft); overflow: hidden; }
+.net-fill { display: block; height: 100%; border-radius: 3px; }
+.net-detail .ttl { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 650; }
+.net-detail .ttl .gdot { width: 11px; height: 11px; }
+.net-detail .sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--muted); margin: 4px 0 12px; }
+.net-stats { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 5px 8px; margin: 14px 0 10px; }
+.net-stats dt { color: var(--muted); }
+.net-stats dd { margin: 0; font-variant-numeric: tabular-nums; }
+.net-note { color: var(--muted); font-size: 12.5px; margin: 0 0 6px; }
+.net-sec h3 { margin: 16px 0 6px; font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--faint); }
+.net-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; overflow-wrap: anywhere; }
+.net-list .linkbtn { font-weight: 600; }
+.net-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 12px; }
+.net-legend > span { display: inline-flex; align-items: center; gap: 6px; }
+.net-sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.seg-Active { background: #12b76a; } .seg-Recent { background: #f79009; } .seg-Dormant { background: #98a2b3; } .seg-none { background: var(--line); }
+.net-gbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 8px; padding: 7px 8px; margin: 0 -8px; width: calc(100% + 16px); border: 0; border-radius: 7px; background: none; cursor: pointer; text-align: left; }
+.net-gbar:hover { background: var(--panel-2); }
+.net-gbar[aria-pressed="true"] { background: var(--accent-soft); }
+.net-gname { display: flex; align-items: center; gap: 7px; min-width: 0; font-weight: 550; }
+.net-gval { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.net-stack { grid-column: 1 / -1; display: flex; gap: 2px; height: 8px; }
+.net-seg { min-width: 3px; border-radius: 2px; }
+.net-seg:last-child { border-radius: 2px 4px 4px 2px; }
+table.grid tbody tr.is-sel td { background: var(--accent-soft); }
+.net-table-head { display: flex; align-items: baseline; gap: 10px; margin: 4px 0 10px; }
+.net-table-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+.net-table-head .faint { font-size: 12px; }
+@media (max-width: 1180px) {
+  .net-grid { grid-template-columns: minmax(0, 1fr); }
+  .net-grid > .col-right { position: static; max-height: none; overflow: visible; }
+}

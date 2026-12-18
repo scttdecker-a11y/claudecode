@@ -385,7 +385,8 @@ def get_org(conn: sqlite3.Connection, *, org_id=None, name: str | None = None, d
                       "start_date": r["start_date"], "end_date": r["end_date"]})
 
     view = {k: org[k] for k in ("id", "name", "kind", "suggested_kind", "website", "segment", "hq", "aliases",
-                                "tags", "billing_emails", "entity_id", "notes", "created_at", "updated_at")}
+                                "tags", "billing_emails", "entity_id", "notes", "category", "created_at",
+                                "updated_at")}
     view["domains"] = org_domains(conn, oid)
     conflicts = active_conflicts(conn, oid, as_of)
     view["conflict_flag"] = bool(org["conflict_flag"]) or bool(conflicts)
@@ -457,7 +458,7 @@ def get_person(conn: sqlite3.Connection, *, person_id=None, email: str | None = 
     person = {
         "id": p["id"], "name": p["full_name"], "name_source": p["name_source"], "title": p["title"],
         "linkedin": p["linkedin"], "notes": p["notes"], "tags": p["tags"],
-        "do_not_contact": bool(p["do_not_contact"]),
+        "do_not_contact": bool(p["do_not_contact"]), "category": p["category"],
         "emails": person_emails(conn, pid),
         "phones": [r["phone"] for r in conn.execute(
             "SELECT phone FROM crm_person_phones WHERE person_id = ? ORDER BY id", (pid,))],

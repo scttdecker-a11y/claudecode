@@ -11,12 +11,12 @@ const STAGE_ORDER = () => Object.fromEntries(E().stages.map((s, i) => [s, i]));
 const TIER_ORDER = { A: 0, B: 1, C: 2, Pass: 3 };
 const stop = (e) => e.stopPropagation();
 
-function pageHead(title, sub, ...actions) {
+export function pageHead(title, sub, ...actions) {
   return h('div', { class: 'page-head' },
     h('div', null, h('h1', null, title), sub ? h('div', { class: 'sub' }, sub) : null),
     actions.length ? h('div', { class: 'record-actions' }, actions) : null);
 }
-function btn(text, onclick, { primary = false, small = false, iconName = null, ghost = false, title = null } = {}) {
+export function btn(text, onclick, { primary = false, small = false, iconName = null, ghost = false, title = null } = {}) {
   return h('button', { type: 'button', title, class: `btn${primary ? ' btn-primary' : ''}${small ? ' btn-sm' : ''}${ghost ? ' btn-ghost' : ''}`, onclick },
     iconName ? icon(iconName, 14) : null, text);
 }
@@ -40,7 +40,7 @@ function stepCell(row) {
 }
 
 // ---------- a sortable, filterable table ----------
-function dataTable({ cols, st, rows, href, emptyText }) {
+export function dataTable({ cols, st, rows, href, onRow, rowKey, emptyText }) {
   const wrap = h('div', { class: 'table-wrap' });
   function draw() {
     const col = cols.find((c) => c.key === st.sort) || cols[0];
@@ -56,9 +56,10 @@ function dataTable({ cols, st, rows, href, emptyText }) {
       draw();
     } }, c.label, c.key === st.sort ? (st.dir > 0 ? ' ↑' : ' ↓') : null)))));
     const shown = sorted.slice(0, st.limit);
+    const go = (r) => { if (onRow) onRow(r); else location.hash = href(r); };
     const tbody = h('tbody', null, shown.map((r) => h('tr', {
-      tabindex: '0', onclick: () => { location.hash = href(r); },
-      onkeydown: (e) => { if (e.key === 'Enter') location.hash = href(r); },
+      tabindex: '0', dataset: rowKey ? { key: rowKey(r) } : null, onclick: () => go(r),
+      onkeydown: (e) => { if (e.key === 'Enter') go(r); },
     }, cols.map((c) => h('td', { class: c.num ? 'num' : null }, c.cell(r))))));
     const parts = [h('table', { class: 'grid' }, thead, tbody)];
     if (!rows.length) parts.push(emptyState('Nothing matches', emptyText));
@@ -77,12 +78,12 @@ function nameCell(name, sub, square) {
   return h('div', { class: 'cell-name' }, avatar(name, { square }),
     h('div', { class: 'row-main' }, h('div', { class: 'nm' }, name || 'Unnamed'), sub ? h('div', { class: 'sb' }, sub) : null));
 }
-function filterSelect(st, key, options, allText, onchange) {
+export function filterSelect(st, key, options, allText, onchange) {
   return select([['', allText], ...options.map((o) => (Array.isArray(o) ? o : [o, label(o)]))], st[key], {
     class: 'select select-sm', 'aria-label': allText, onchange: (e) => { st[key] = e.target.value; onchange(); },
   });
 }
-function searchBox(st, placeholder, onchange) {
+export function searchBox(st, placeholder, onchange) {
   return h('input', { class: 'input input-sm', type: 'search', placeholder, value: st.q, 'aria-label': placeholder,
     oninput: (e) => { st.q = e.target.value; onchange(); } });
 }
@@ -514,7 +515,8 @@ export async function org(id) {
     h('div', { class: 'record-actions' },
       btn('Log touch', () => F.logTouch({ org: ref, people: d.people }), { iconName: 'call' }),
       btn('Opportunity', () => F.newOpportunity({ org: ref }), { iconName: 'plus' }),
-      btn('Person', () => F.newPerson({ org: ref }), { iconName: 'plus' })));
+      btn('Person', () => F.newPerson({ org: ref }), { iconName: 'plus' }),
+      o.category ? btn('Map', () => { location.hash = '#/network/org-' + o.id; }, { iconName: 'network', title: 'Show on the network map' }) : null));
   const banner = o.conflict_flag ? h('div', { class: 'banner banner-bad' }, icon('alert'),
     h('div', null, h('strong', null, 'Conflict: no prospect outreach.'), ' ',
       [...(d.conflicts || []).map((c) => label(c.kind) + (c.against ? ` (${c.against.name})` : '') + (c.until ? ` until ${fmtDate(c.until, true)}` : '')), o.conflict_note].filter(Boolean).join('; '))) : null;
@@ -596,7 +598,8 @@ export async function person(id) {
     h('div', { class: 'record-title' }, h('h1', null, name, ' ', rel ? pill(rel.type) : null, ' ', rel ? tier(rel.tier) : null,
       p.do_not_contact ? [' ', h('span', { class: 'pill pill-dnc' }, icon('ban', 12), 'Do not contact')] : null), sub),
     h('div', { class: 'record-actions' }, btn('Log touch', () => F.logTouch({ person: ref }), { iconName: 'call' }),
-      main ? btn('Opportunity', () => F.newOpportunity({ org: main.org }), { iconName: 'plus' }) : null));
+      main ? btn('Opportunity', () => F.newOpportunity({ org: main.org }), { iconName: 'plus' }) : null,
+      p.category ? btn('Map', () => { location.hash = '#/network/person-' + p.id; }, { iconName: 'network', title: 'Show on the network map' }) : null));
   const cc = d.can_contact || {};
   let banner = null;
   if (cc.allowed) {

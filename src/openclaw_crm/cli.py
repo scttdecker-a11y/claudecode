@@ -175,22 +175,29 @@ def map_logos(html_path: str, out_path: str) -> dict:
 
 
 def run_ui(config, *, port: int = 8765, caller: str | None = None, open_browser: bool = False,
-           verbose: bool = False) -> int:
+           verbose: bool = False, logos: str | None = None) -> int:
     """Serve the web app on 127.0.0.1 until interrupted. The printed link carries this run's token;
-    CRM_UI_TOKEN fixes the token instead (for a launchd agent with a bookmark)."""
+    CRM_UI_TOKEN fixes the token instead (for a launchd agent with a bookmark). logos: a `crm map-logos`
+    file for the network page."""
     import os
     import webbrowser
 
-    from .ui.server import UIServer
+    from .ui.server import UIServer, load_logos
     caller = (caller or (config.human_callers or ["owner"])[0]).strip()
+    try:
+        logo_map = load_logos(logos)
+    except (OSError, ValueError) as exc:
+        _print({"error": "bad_logos", "message": f"cannot read the logos file: {exc}"})
+        return 1
     crm = CRM(config, pinned_caller=caller)
     try:
-        server = UIServer(crm, caller, port=port, token=os.environ.get("CRM_UI_TOKEN") or None, verbose=verbose)
+        server = UIServer(crm, caller, port=port, token=os.environ.get("CRM_UI_TOKEN") or None, verbose=verbose,
+                          logos=logo_map)
     except (CRMError, OSError) as exc:
         crm.close()
         _print({"error": "cannot_start", "message": str(exc)})
         return 1
-    _print({"url": server.url, "caller": caller, "db": str(config.db_path),
+    _print({"url": server.url, "caller": caller, "db": str(config.db_path), "logos": len(logo_map),
             "note": "listening on this machine only; Ctrl-C stops it"})
     sys.stdout.flush()
     if open_browser:
@@ -314,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="who the app acts as; defaults to the first human caller in the config")
     s.add_argument("--open", action="store_true", help="open it in the browser")
     s.add_argument("--verbose", action="store_true", help="log each request (paths only)")
+    s.add_argument("--logos", metavar="FILE", help="logos for the network page: the file crm map-logos writes")
     s = sub.add_parser("export-messages", help="on the Mac: Apple Messages rollups as JSONL for another host")
     s.add_argument("out")
     s.add_argument("--days", type=int, default=7)
@@ -330,7 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "ui":
-        return run_ui(config, port=args.port, caller=args.ui_caller, open_browser=args.open, verbose=args.verbose)
+        return run_ui(config, port=args.port, caller=args.ui_caller, open_browser=args.open, verbose=args.verbose,
+                      logos=args.logos)
 
     if args.cmd == "serve":
         from .server import build_server

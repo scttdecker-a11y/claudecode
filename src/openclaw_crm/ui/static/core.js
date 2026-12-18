@@ -60,6 +60,7 @@ const ICONS = {
   check: 'M5 12.5l4.5 4.5L19 7.5',
   flag: 'M5 21V4|M5 4h11l-2 4 2 4H5',
   arrow: 'M5 12h14|M13 6l6 6-6 6',
+  network: 'M12 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z|M5 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z|M19 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z|M12 8v4|M12 12l-5.2 4.4|M12 12l5.2 4.4',
 };
 export function icon(name, size = 16) {
   const NS = 'http://www.w3.org/2000/svg';
