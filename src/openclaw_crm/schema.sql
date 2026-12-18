@@ -2,7 +2,8 @@
 --
 -- The brief's twelve tables are crm_orgs, crm_people, crm_affiliations,
 -- crm_relationships, crm_touches, crm_sources, crm_merges, crm_opportunities,
--- crm_stage_history, crm_org_links, crm_outbound and crm_conflicts. The array
+-- crm_stage_history, crm_org_links, crm_outbound and crm_conflicts. Version 3 adds
+-- crm_categories and crm_baselines for the network map. The array
 -- fields the brief puts on orgs and people (domains[], emails[], phones[]) live in
 -- their own tables so that one email or domain can belong to exactly one record,
 -- which identity resolution depends on. The remaining tables are bookkeeping:
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS crm_orgs (
     website         TEXT,
     entity_id       INTEGER,                        -- OpenClaw entities.id, nullable
     segment         TEXT,
+    category        TEXT,                           -- a crm_categories key: the org's group on the network map
     hq              TEXT,
     aliases         TEXT NOT NULL DEFAULT '[]',     -- other names (QuickBooks names, former names)
     tags            TEXT NOT NULL DEFAULT '[]',
@@ -46,6 +48,7 @@ CREATE TABLE IF NOT EXISTS crm_orgs (
 );
 CREATE INDEX IF NOT EXISTS crm_orgs_name ON crm_orgs(name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS crm_orgs_entity ON crm_orgs(entity_id);
+CREATE INDEX IF NOT EXISTS crm_orgs_category ON crm_orgs(category);
 
 CREATE TABLE IF NOT EXISTS crm_org_domains (
     id          INTEGER PRIMARY KEY,
@@ -65,6 +68,7 @@ CREATE TABLE IF NOT EXISTS crm_people (
     notes           TEXT,
     tags            TEXT NOT NULL DEFAULT '[]',
     do_not_contact  INTEGER NOT NULL DEFAULT 0,
+    category        TEXT,                           -- set for a person shown as a node of their own on the map
     zone            TEXT NOT NULL DEFAULT 'yours' CHECK (zone IN ('yours', 'client', 'public')),
     zone_org_id     INTEGER REFERENCES crm_orgs(id),  -- the client, when zone is 'client'
     merged_into_id  INTEGER REFERENCES crm_people(id),
@@ -135,8 +139,9 @@ CREATE TABLE IF NOT EXISTS crm_org_links (
     from_org_id  INTEGER NOT NULL REFERENCES crm_orgs(id),
     to_org_id    INTEGER REFERENCES crm_orgs(id),   -- null when the label names no known org
     kind         TEXT NOT NULL DEFAULT 'other'
-                 CHECK (kind IN ('owns', 'placed_owner', 'co_invests', 'competes_with', 'refers', 'other')),
-    label        TEXT,                              -- free text, e.g. the dashboard's "linked" entry
+                 CHECK (kind IN ('owns', 'placed_owner', 'co_invests', 'invests', 'board', 'customer', 'partner',
+                                 'service', 'diligence', 'deal_interest', 'competes_with', 'refers', 'other')),
+    label        TEXT,                              -- free text, e.g. the dashboard's "linked" entry or the map's line label
     start_date   TEXT,
     end_date     TEXT,
     source       TEXT,
@@ -251,6 +256,37 @@ CREATE TABLE IF NOT EXISTS crm_conflicts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS crm_conflicts_key ON crm_conflicts(org_id, kind, IFNULL(against_org_id, 0));
 CREATE INDEX IF NOT EXISTS crm_conflicts_against ON crm_conflicts(against_org_id);
+
+-- The groups of the network map (operating seats, clients, investor network...), in the order it lays them out.
+CREATE TABLE IF NOT EXISTS crm_categories (
+    id          INTEGER PRIMARY KEY,
+    key         TEXT NOT NULL UNIQUE,               -- short code, e.g. 'inv'
+    label       TEXT NOT NULL,
+    sort        INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- Contact counted before the CRM's own touches begin, from a source that gave totals rather than
+-- single touches (the network map). Reads add a record's rows together, then the touches after
+-- `through` on top of them; the latest last_at counts as a touch for the due list.
+CREATE TABLE IF NOT EXISTS crm_baselines (
+    id           INTEGER PRIMARY KEY,
+    record_type  TEXT NOT NULL CHECK (record_type IN ('person', 'org')),
+    record_id    INTEGER NOT NULL,
+    source       TEXT NOT NULL,                     -- e.g. 'network_map'
+    source_ref   TEXT NOT NULL DEFAULT '',          -- the source's own id: one row per map node a record stands for
+    through      TEXT NOT NULL,                     -- YYYY-MM-DD: the counts run to this date
+    meetings     INTEGER NOT NULL DEFAULT 0,
+    emails       INTEGER NOT NULL DEFAULT 0,        -- sent email
+    first_at     TEXT,                              -- YYYY-MM-DD
+    last_at      TEXT,                              -- YYYY-MM-DD
+    recent       TEXT NOT NULL DEFAULT '[]',        -- latest subject lines, newest first; never bodies
+    note         TEXT,                              -- the source's one line on the record (an org's note, a person's role)
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    UNIQUE (record_type, record_id, source, source_ref)
+);
 
 CREATE TABLE IF NOT EXISTS crm_sources (
     id           INTEGER PRIMARY KEY,

@@ -78,6 +78,7 @@ class Config:
     # Callers: name -> {tools, zones, clients}. See access.py.
     callers: dict = field(default_factory=dict)
     require_registration: bool = False
+    page_artifact: str = ""  # [page] artifact: the claude.ai page that `crm export-page` feeds
 
     @classmethod
     def load(cls, path: str | os.PathLike | None = None) -> "Config":
@@ -87,11 +88,14 @@ class Config:
             with toml_path.open("rb") as fh:
                 data = tomllib.load(fh)
             cfg._apply(data.get("crm", data))
+            cfg.page_artifact = str((data.get("page") or {}).get("artifact") or "").strip()
         env = os.environ
         if env.get("CRM_DB_PATH"):
             cfg.db_path = Path(env["CRM_DB_PATH"])
         if env.get("CRM_IE_DB_PATH"):
             cfg.ie_db_path = Path(env["CRM_IE_DB_PATH"])
+        if env.get("CRM_PAGE_ARTIFACT"):
+            cfg.page_artifact = env["CRM_PAGE_ARTIFACT"].strip()
         if env.get("CRM_TZ"):
             cfg.tz = env["CRM_TZ"]
         if env.get("CRM_OWNER_EMAILS"):

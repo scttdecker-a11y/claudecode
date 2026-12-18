@@ -26,7 +26,8 @@ CHANNELS = ("email", "meeting", "call", "text", "invoice", "other")
 DIRECTIONS = ("in", "out", "both")
 OPP_STAGES = ("identified", "qualified", "proposal", "won", "lost")
 OPP_CLOSED = ("won", "lost")
-LINK_KINDS = ("owns", "placed_owner", "co_invests", "competes_with", "refers", "other")
+LINK_KINDS = ("owns", "placed_owner", "co_invests", "invests", "board", "customer", "partner", "service", "diligence",
+              "deal_interest", "competes_with", "refers", "other")
 CONFLICT_KINDS = ("diligence_target", "past_diligence_subject", "portfolio_competitor", "sponsor_exclusivity", "other")
 CONFLICT_BLOCKS = ("outreach", "offers", "all")
 OUTBOUND_STATUSES = ("prepared", "edited", "sent", "not_sent")
@@ -254,13 +255,15 @@ def upsert_org(tx: Tx, *, org_id=None, name: str | None = None, kind: str | None
                segment: str | None = None, hq: str | None = None, aliases: list[str] | None = None,
                tags: list[str] | None = None, notes: str | None = None, conflict_flag: bool | None = None,
                conflict_note: str | None = None, billing_emails: list[str] | None = None,
-               suggested_kind: str | None = None, clear: Iterable[str] = (), create: bool = True,
-               zone: str | None = None, zone_org_id=None, links: list[dict] | None = None,
+               suggested_kind: str | None = None, category: str | None = None, clear: Iterable[str] = (),
+               create: bool = True, zone: str | None = None, zone_org_id=None, links: list[dict] | None = None,
                source: str = "manual", source_ref: str = "") -> dict:
     """Create or update an org. Matches an existing org by id, then domain, then name.
 
+    category: a crm_categories key, which puts the org on the network map.
     links: facts to other orgs, each {to_org_id, kind, label?, start_date?, end_date?, remove?}."""
     _check(kind, ORG_KINDS, "kind")
+    category = check_category(tx, category)
     zv = zone_values(tx, zone, zone_org_id)
     clear = set(clear or ())
     doms = _uniq(ident.normalize_domain(d) for d in (domains or []))
@@ -309,7 +312,7 @@ def upsert_org(tx: Tx, *, org_id=None, name: str | None = None, kind: str | None
     if kind and kind != org["kind"]:
         updates["kind"] = kind
     for key, value in (("website", website), ("segment", segment), ("hq", hq), ("notes", notes),
-                       ("suggested_kind", suggested_kind)):
+                       ("suggested_kind", suggested_kind), ("category", category)):
         if value is not None and value != org[key]:
             updates[key] = value
     if entity_id is not None:
@@ -330,7 +333,8 @@ def upsert_org(tx: Tx, *, org_id=None, name: str | None = None, kind: str | None
     for field in clear:
         if field in ("aliases", "tags", "billing_emails"):
             updates[field] = []
-        elif field in ("website", "segment", "hq", "notes", "conflict_note", "entity_id", "suggested_kind"):
+        elif field in ("website", "segment", "hq", "notes", "conflict_note", "entity_id", "suggested_kind",
+                       "category"):
             updates[field] = None
         elif field == "conflict_flag":
             updates[field] = 0
@@ -610,10 +614,13 @@ def upsert_person(tx: Tx, *, person_id=None, full_name: str | None = None, email
                   org_id=None, org_domain: str | None = None, org_name: str | None = None,
                   role: str | None = None, is_primary: bool | None = None, start_date: str | None = None,
                   end_date: str | None = None, clear: Iterable[str] = (), name_source: str | None = None,
-                  zone: str | None = None, zone_org_id=None,
+                  category: str | None = None, zone: str | None = None, zone_org_id=None,
                   source: str | None = None, source_ref: str = "") -> dict:
-    """Create or update a person and, optionally, an affiliation. Runs the identity rules first."""
+    """Create or update a person and, optionally, an affiliation. Runs the identity rules first.
+
+    category: a crm_categories key, for a person shown on the network map as a node of their own."""
     zv = zone_values(tx, zone, zone_org_id)
+    category = check_category(tx, category)
     source = source or ("manual" if tx.is_human else "agent")
     name_source = name_source or ("manual" if tx.is_human else "agent")
     clear = set(clear or ())
@@ -670,6 +677,8 @@ def upsert_person(tx: Tx, *, person_id=None, full_name: str | None = None, email
         updates["linkedin"] = linkedin
     if notes is not None:
         updates["notes"] = notes
+    if category is not None:
+        updates["category"] = category
     if tags:
         updates["tags"] = _uniq([*person["tags"], *tags])
     if do_not_contact is not None:
@@ -679,7 +688,7 @@ def upsert_person(tx: Tx, *, person_id=None, full_name: str | None = None, email
     for field in clear:
         if field == "tags":
             updates["tags"] = []
-        elif field in ("title", "linkedin", "notes"):
+        elif field in ("title", "linkedin", "notes", "category"):
             updates[field] = None
         else:
             raise Invalid(f"cannot clear {field!r} on a person")
@@ -860,8 +869,9 @@ def _find_link(tx: Tx, from_org_id: int, to_org_id: int | None, kind: str, label
 
 def add_org_link(tx: Tx, from_org_id, to_org_id=None, *, kind: str = "other", label: str | None = None,
                  start_date: str | None = None, end_date: str | None = None, source: str = "manual") -> int:
-    """A fact between two orgs: owns, placed_owner (placed the owner in a role there), co_invests,
-    competes_with, refers. Without a known target org, the label alone records it."""
+    """A fact between two orgs: owns, placed_owner (placed the owner in a role there), co_invests, invests,
+    board, customer, partner, service, diligence, deal_interest, competes_with, refers. Without a known target
+    org, the label alone records it."""
     kind = slug(kind) or "other"
     _check(kind, LINK_KINDS, "kind")
     from_org_id = canonical_org(tx, from_org_id)
@@ -900,6 +910,82 @@ def remove_org_link(tx: Tx, from_org_id, to_org_id=None, *, kind: str = "other",
     if row:
         tx.delete("crm_org_links", row["id"])
     return bool(row)
+
+
+# --- network map: categories and baselines -----------------------------------------------------
+
+def check_category(x, key: str | None) -> str | None:
+    """A crm_categories key, or None. Refuses a key the categories table does not hold."""
+    if key is None:
+        return None
+    key = str(key).strip()
+    if not key:
+        return None
+    if not _c(x).execute("SELECT 1 FROM crm_categories WHERE key = ?", (key,)).fetchone():
+        keys = [r[0] for r in _c(x).execute("SELECT key FROM crm_categories ORDER BY sort, key")]
+        raise Invalid(f"unknown category {key!r}; known: {keys or 'none yet (import the network map first)'}")
+    return key
+
+
+def set_category(tx: Tx, key: str, label: str, sort: int | None = None) -> int:
+    """Create or rename one group of the network map."""
+    key, label = str(key or "").strip(), str(label or "").strip()
+    if not key or not label:
+        raise Invalid("a category needs a key and a label")
+    row = row_to_dict(tx.one("SELECT * FROM crm_categories WHERE key = ?", (key,)))
+    values = {"label": label, **({"sort": int(sort)} if sort is not None else {})}
+    if row:
+        tx.update("crm_categories", row["id"], values)
+        return row["id"]
+    return tx.insert("crm_categories", {"key": key, "sort": 0, **values})
+
+
+def set_baseline(tx: Tx, record_type: str, record_id: int, *, source: str, source_ref: str = "", through,
+                 meetings: int = 0, emails: int = 0, first_at=None, last_at=None, recent: list[str] | None = None,
+                 note: str | None = None) -> int:
+    """Record contact counted through a date by a source that gave totals (the network map).
+
+    One row per record, source and source_ref (a map node); a second call replaces its counts, and reads
+    add a record's rows together. Subject lines only."""
+    _check(record_type, ("person", "org"), "record_type")
+    record_id = canonical(tx, "crm_people" if record_type == "person" else "crm_orgs", record_id)
+    values = {"through": timeutil.parse_date(through).isoformat(),
+              "meetings": max(0, int(meetings or 0)), "emails": max(0, int(emails or 0)),
+              "first_at": timeutil.parse_date(first_at).isoformat() if first_at else None,
+              "last_at": timeutil.parse_date(last_at).isoformat() if last_at else None,
+              "recent": [str(s).strip() for s in (recent or []) if str(s).strip()][:5],
+              "note": (note or "").strip() or None}
+    source_ref = str(source_ref or "")
+    row = tx.one("SELECT id FROM crm_baselines WHERE record_type = ? AND record_id = ? AND source = ? "
+                 "AND source_ref = ?", (record_type, record_id, source, source_ref))
+    if row:
+        tx.update("crm_baselines", row["id"], values)
+        return row["id"]
+    return tx.insert("crm_baselines", {"record_type": record_type, "record_id": record_id, "source": source,
+                                       "source_ref": source_ref, **values})
+
+
+def _merge_baselines(tx: Tx, record_type: str, keep: int, gone: int) -> None:
+    """Move the merged record's baselines to the kept one; two for the same source and ref are added together."""
+    for b in tx.all("SELECT * FROM crm_baselines WHERE record_type = ? AND record_id = ?", (record_type, gone)):
+        b = row_to_dict(b)
+        dup = row_to_dict(tx.one("SELECT * FROM crm_baselines WHERE record_type = ? AND record_id = ? "
+                                 "AND source = ? AND source_ref = ?",
+                                 (record_type, keep, b["source"], b["source_ref"])))
+        if not dup:
+            tx.update("crm_baselines", b["id"], {"record_id": keep})
+            continue
+        firsts = [d for d in (dup["first_at"], b["first_at"]) if d]
+        lasts = [d for d in (dup["last_at"], b["last_at"]) if d]
+        newer = b if (b["last_at"] or "") > (dup["last_at"] or "") else dup
+        older = dup if newer is b else b
+        tx.update("crm_baselines", dup["id"], {
+            "meetings": dup["meetings"] + b["meetings"], "emails": dup["emails"] + b["emails"],
+            "through": max(dup["through"], b["through"]),
+            "first_at": min(firsts) if firsts else None, "last_at": max(lasts) if lasts else None,
+            "recent": _uniq([*newer["recent"], *older["recent"]])[:5],
+            "note": _join_text(dup["note"], b["note"])})
+        tx.delete("crm_baselines", b["id"])
 
 
 # --- conflicts register --------------------------------------------------------------------------
@@ -1236,6 +1322,7 @@ def merge_people(tx: Tx, keep_id, merge_id, *, reason: str, by: str) -> int:
             else:
                 tx.update("crm_touches", t["id"], {"person_id": keep})
         _merge_relationships(tx, {"person_id": keep}, {"person_id": gone})
+        _merge_baselines(tx, "person", keep, gone)
         for r in tx.all("SELECT id, person_id FROM crm_relationships WHERE referred_by_person_id = ?", (gone,)):
             tx.update("crm_relationships", r["id"], {"referred_by_person_id": None if r["person_id"] == keep else keep})
         for table in ("crm_outbound", "crm_opportunities"):
@@ -1245,7 +1332,7 @@ def merge_people(tx: Tx, keep_id, merge_id, *, reason: str, by: str) -> int:
         updates = dict(_stricter_zone(kp, gp))
         if gp["full_name"] and gp["name_quality"] > kp["name_quality"]:
             updates.update(full_name=gp["full_name"], name_quality=gp["name_quality"], name_source=gp["name_source"])
-        for key in ("title", "linkedin"):
+        for key in ("title", "linkedin", "category"):
             if not kp[key] and gp[key]:
                 updates[key] = gp[key]
         if gp["notes"]:
@@ -1291,6 +1378,7 @@ def merge_orgs(tx: Tx, keep_id, merge_id, *, reason: str, by: str) -> int:
             else:
                 tx.update("crm_touches", t["id"], {"org_id": keep})
         _merge_relationships(tx, {"org_id": keep}, {"org_id": gone})
+        _merge_baselines(tx, "org", keep, gone)
         for r in tx.all("SELECT id, org_id FROM crm_relationships WHERE owner_org_id = ?", (gone,)):
             tx.update("crm_relationships", r["id"], {"owner_org_id": None if r["org_id"] == keep else keep})
         for col in ("from_org_id", "to_org_id"):
@@ -1327,7 +1415,7 @@ def merge_orgs(tx: Tx, keep_id, merge_id, *, reason: str, by: str) -> int:
                    **_stricter_zone(ko, go)}
         if updates.get("zone_org_id") == keep:
             updates.update(zone="yours", zone_org_id=None)
-        for key in ("website", "segment", "hq", "entity_id", "suggested_kind"):
+        for key in ("website", "segment", "hq", "entity_id", "suggested_kind", "category"):
             if ko[key] is None and go[key] is not None:
                 updates[key] = go[key]
         if ko["kind"] == "other" and go["kind"] != "other":

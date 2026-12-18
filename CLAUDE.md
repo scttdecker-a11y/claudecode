@@ -18,7 +18,8 @@ sync jobs. No UI. Read README.md for the design; this file is the working rules.
 - `outreach.py`: `can_contact`, warm `paths` and `attribution`. `access.py`: the caller registry and data zones.
 - `importers.py`: bulk imports with savepoint dry runs. `sync/`: jobs and providers.
 - `tools.py`: the MCP tools (docstrings are what agents read: keep them accurate and short).
-- `cli.py`: the same operations from a shell, plus `check`, `openclaw-describe` and `export-messages`.
+- `cli.py`: the same operations from a shell, plus `check`, `openclaw-describe`, `export-messages`, and
+  `export-page`/`map-logos` for the CRM page (deploy/page-refresh-task.md refreshes it).
 
 ## Rules the code depends on
 
@@ -35,6 +36,11 @@ sync jobs. No UI. Read README.md for the design; this file is the working rules.
 - Caller names starting with `sync` belong to the sync jobs; tools refuse them.
 - Stage changes on relationships and opportunities go through `core.record_stage_change`.
 - The drafting log carries note bodies and assessments: only the subject before " — " is ever kept.
+- The network map: an org or person with a `category` is a node. `crm_baselines` hold counts a source
+  gave as totals (one row per record, source and source_ref); reads add touches after `through`, and a
+  baseline's `last_at` counts as a touch. Baselines and categories follow merges.
+- Page files (`crm export-page`) carry no phones and no emails except as a nameless person's name;
+  the page's link lives in crm.toml (`[page] artifact`), never in the repo.
 
 ## Commands
 
@@ -50,3 +56,4 @@ PYTHONPATH=src python3 -m openclaw_crm --db /tmp/x.db stats
 - The `ie.db` column names are guessed; confirm with `crm openclaw-describe` on the Mac mini.
 - Registering the tools on openclaw-ie, the launchd agents, the dashboard/brief cutover, and the caller
   registry entries for the 2027 agents (crm.toml, on the host).
+- The page's daily refresh task (deploy/page-refresh-task.md) on the Mac mini, once the CRM is installed there.

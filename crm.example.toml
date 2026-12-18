@@ -66,3 +66,6 @@ zones = ["yours", "public"]
 # Column overrides for ie.db, if `crm openclaw-describe` shows other names.
 # [crm.openclaw_columns.engagement_observations]
 # observed_at = "seen_at"
+
+[page]                                      # the CRM page on claude.ai that `crm export-page` feeds
+artifact = ""                               # its link; the scheduled refresh task reads it here

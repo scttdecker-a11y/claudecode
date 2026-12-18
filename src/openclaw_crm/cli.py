@@ -9,7 +9,7 @@ import argparse
 import json
 import sys
 
-from . import importers, queries
+from . import importers, queries, timeutil
 from .db import CRMError
 from .service import CRM
 
@@ -110,23 +110,68 @@ def export_messages(config, out_path: str, days: int = 7) -> dict:
     return {"path": str(path), "records": len(kept), "since": since}
 
 
-def export_page(crm: CRM, out_path: str, as_of: str | None = None) -> dict:
-    """Write every relationship as flat rows, {rows, meta}, for the CRM page (a Data artifact) or a sheet.
+# The page's datasets: file name, dataset id, and the queries whose code goes in the file's meta.
+PAGE_FILES = (("relationships.json", "relationships"), ("network_firms.json", "network_firms"),
+              ("network_people.json", "network_people"), ("network_links.json", "network_links"))
 
-    meta carries the code that made the rows, read from the installed module, so a reader can check it.
-    """
+
+def _page_meta(as_of: str, rule: str, fns) -> list[dict]:
+    """meta for a page file: the date, the rule, and the code that made the rows, read from the installed
+    module so a reader can check it."""
     import inspect
+    meta = [{"label": "Made by", "value": "crm export-page"}, {"label": "As of", "value": as_of},
+            {"label": "Rule", "value": rule}]
+    for fn in fns:
+        meta.append({"label": f"queries.{fn.__name__}", "value": inspect.getsource(fn), "type": "code",
+                     "lang": "python"})
+    return meta
+
+
+def export_page(crm: CRM, out: str, as_of: str | None = None) -> dict:
+    """Write the CRM page's data as flat {rows, meta} JSON files.
+
+    out ending in .json: relationships only, to that file. Otherwise out is a folder, and it gets
+    relationships.json, network_firms.json, network_people.json and network_links.json; the result lists them
+    with their dataset ids, for the scheduled task that uploads them to the page."""
     from pathlib import Path
-    rows = queries.relationship_rows(crm.conn, as_of=as_of)
-    meta = [{"label": "Made by", "value": "crm export-page"},
-            {"label": "As of", "value": rows[0]["as_of"] if rows else (as_of or "")},
-            {"label": "Due rule", "value": "days since the last touch over cadence_days, or never touched"}]
-    for fn in (queries.relationship_rows, queries.due_state):
-        meta.append({"label": f"queries.{fn.__name__}", "value": inspect.getsource(fn),
-                     "type": "code", "lang": "python"})
-    path = Path(out_path).expanduser()
-    path.write_text(json.dumps({"rows": rows, "meta": meta}, ensure_ascii=False, indent=1), encoding="utf-8")
-    return {"path": str(path), "rows": len(rows), "due": sum(1 for r in rows if r["due"])}
+    as_of_day = (timeutil.parse_date(as_of) if as_of else timeutil.today()).isoformat()
+    rels = queries.relationship_rows(crm.conn, as_of=as_of_day)
+    rel_doc = {"rows": rels, "meta": _page_meta(
+        as_of_day, "due: days since the last touch over cadence_days, or never touched",
+        (queries.relationship_rows, queries.due_state))}
+    path = Path(out).expanduser()
+    if path.suffix.lower() == ".json":
+        path.write_text(json.dumps(rel_doc, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"path": str(path), "rows": len(rels), "due": sum(1 for r in rels if r["due"])}
+    path.mkdir(parents=True, exist_ok=True)
+    net = queries.network_rows(crm.conn, as_of=as_of_day)
+    net_rule = ("counts: the map's baselines through their date plus the CRM's meetings and sent email after it; "
+                "weight = meetings + emails / 3; recency: Active within 60 days, Recent within 183, else Dormant")
+    docs = {"relationships": rel_doc}
+    for key in ("firms", "people", "links"):
+        docs[f"network_{key}"] = {"rows": net[key], "meta": _page_meta(
+            as_of_day, net_rule, (queries.network_rows, queries.contact_counts, queries.recency))}
+    files = []
+    for name, dataset in PAGE_FILES:
+        target = path / name
+        target.write_text(json.dumps(docs[dataset], ensure_ascii=False, indent=1), encoding="utf-8")
+        files.append({"dataset": dataset, "path": str(target), "rows": len(docs[dataset]["rows"])})
+    return {"artifact": crm.config.page_artifact, "as_of": as_of_day, "files": files,
+            "due": sum(1 for r in rels if r["due"])}
+
+
+def map_logos(html_path: str, out_path: str) -> dict:
+    """Copy the logos out of the saved relationship map page, keyed by domain, for the page's logo dataset.
+    Only data:image URLs are kept."""
+    from pathlib import Path
+    data = importers.map_data_from_html(Path(html_path).expanduser().read_text(encoding="utf-8"))
+    rows = []
+    for n in data.get("orgs") or []:
+        logo, dom = n.get("logo") or "", (n.get("dom") or "").strip().lower()
+        if dom and isinstance(logo, str) and logo.startswith("data:image/") and ";base64," in logo[:40]:
+            rows.append({"domain": dom, "logo": logo})
+    Path(out_path).expanduser().write_text(json.dumps({"rows": rows}, ensure_ascii=False), encoding="utf-8")
+    return {"path": out_path, "logos": len(rows)}
 
 
 def openclaw_describe(crm: CRM) -> dict:
@@ -226,9 +271,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--expect-dashboard-orgs", type=int)
     s.add_argument("--expect-contacts", type=int, help="number of relationship-log documents imported")
     sub.add_parser("openclaw-describe", help="print ie.db's relevant table schemas")
-    s = sub.add_parser("export-page", help="every relationship as flat rows (JSON) for the CRM page")
-    s.add_argument("out")
+    s = sub.add_parser("export-page", help="the CRM page's data: a folder of JSON files (or one .json file)")
+    s.add_argument("out", help="a folder for all the page's files, or a .json path for relationships only")
     s.add_argument("--as-of")
+    s = sub.add_parser("map-logos", help="copy the logos out of the saved relationship map page")
+    s.add_argument("html")
+    s.add_argument("out")
     s = sub.add_parser("export-messages", help="on the Mac: Apple Messages rollups as JSONL for another host")
     s.add_argument("out")
     s.add_argument("--days", type=int, default=7)
@@ -331,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
                                      expect_contacts=args.expect_contacts))
         elif args.cmd == "export-page":
             _print(export_page(crm, args.out, args.as_of))
+        elif args.cmd == "map-logos":
+            _print(map_logos(args.html, args.out))
         elif args.cmd == "openclaw-describe":
             _print(openclaw_describe(crm))
     except CRMError as exc:

@@ -69,8 +69,8 @@ class CRM:
     def stats(self) -> dict:
         tables = ["crm_orgs", "crm_org_domains", "crm_people", "crm_person_emails", "crm_person_phones",
                   "crm_affiliations", "crm_relationships", "crm_org_links", "crm_touches", "crm_opportunities",
-                  "crm_stage_history", "crm_outbound", "crm_conflicts", "crm_sources", "crm_merges",
-                  "crm_review_queue", "crm_changes"]
+                  "crm_stage_history", "crm_outbound", "crm_conflicts", "crm_categories", "crm_baselines",
+                  "crm_sources", "crm_merges", "crm_review_queue", "crm_changes"]
         with self.lock:
             out = {t: self.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
             out["orgs_active"] = self.conn.execute(

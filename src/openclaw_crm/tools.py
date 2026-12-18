@@ -464,7 +464,8 @@ def build_tools(crm: CRM) -> list[tuple[Callable, bool]]:
 
         format: 'orgs' (prospect sheet, market maps), 'people', 'dashboard_partners' (the dashboard's
         data/portfolio/partners documents), 'dashboard_contacts' (its data/portfolio/contacts relationship
-        log), 'quickbooks_customers', 'fireflies_contacts'.
+        log), 'quickbooks_customers', 'fireflies_contacts', 'network_map' (the relationship map page's data:
+        its saved HTML as path, or rows=[its window.D object]; options.through is the date its counts run to).
         Give rows (a list of objects), csv_text, or a path on the CRM's machine.
         mapping: {field: column} when headers differ, e.g. {"name": "Company", "tier": "Owner tier"}.
         options for 'orgs': default_kind (e.g. 'company'), relationship_tiers (default ['A','B']: only

@@ -10,6 +10,7 @@ rolls everything back.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -19,12 +20,41 @@ from typing import Any, Iterator
 
 from . import timeutil
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
+
+
+def _schema_sql() -> str:
+    return resources.files("openclaw_crm").joinpath("schema.sql").read_text()
+
+
+def _create_statement(table: str) -> str:
+    """The CREATE TABLE statement for one table, as schema.sql has it now."""
+    m = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \(.*?\n\);", _schema_sql(), re.S)
+    if not m:
+        raise RuntimeError(f"schema.sql has no table {table}")
+    return m.group(0)
+
+
+def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
+    """Version 3: network map categories and baselines, and more kinds of org link."""
+    conn.execute("ALTER TABLE crm_orgs ADD COLUMN category TEXT")
+    conn.execute("ALTER TABLE crm_people ADD COLUMN category TEXT")
+    # SQLite cannot change a CHECK constraint in place, so crm_org_links is rebuilt with the new kinds.
+    # schema.sql recreates its indexes once the migration is done.
+    cols = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(crm_org_links)"))
+    conn.execute("ALTER TABLE crm_org_links RENAME TO crm_org_links_v2")
+    for index in ("crm_org_links_pair", "crm_org_links_label", "crm_org_links_to"):
+        conn.execute(f"DROP INDEX IF EXISTS {index}")
+    conn.execute(_create_statement("crm_org_links"))
+    conn.execute(f"INSERT INTO crm_org_links ({cols}) SELECT {cols} FROM crm_org_links_v2")
+    conn.execute("DROP TABLE crm_org_links_v2")
+
+
 # Steps that bring an older database up to SCHEMA_VERSION: {from_version: function(conn)}.
 # Version 1 came from the first build, which was never deployed; it is rebuilt, not migrated.
-MIGRATIONS: dict[int, Any] = {}
+MIGRATIONS: dict[int, Any] = {2: _migrate_2_to_3}
 
-JSON_COLUMNS = {"aliases", "tags", "billing_emails", "qb_customer_ids", "evidence"}
+JSON_COLUMNS = {"aliases", "tags", "billing_emails", "qb_customer_ids", "evidence", "recent"}
 # Bookkeeping tables whose writes are not logged as data changes.
 # crm_merges is an audit log of its own: undoing a merge marks its row undone instead of deleting it.
 UNLOGGED_TABLES = {"crm_changes", "crm_sync_state", "crm_sync_runs", "crm_meta", "crm_merges"}
@@ -84,11 +114,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
             raise CRMError(f"this database has schema version {version}, from an earlier build that has no "
                            f"migration to version {target}. Move the file aside and rebuild it with "
                            f"`crm init`, the imports and the sync jobs.")
-        step(conn)
-        version += 1
-        conn.execute("UPDATE crm_meta SET value = ? WHERE key = 'schema_version'", (str(version),))
-    sql = resources.files("openclaw_crm").joinpath("schema.sql").read_text()
-    conn.executescript(sql)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            step(conn)
+            version += 1
+            conn.execute("UPDATE crm_meta SET value = ? WHERE key = 'schema_version'", (str(version),))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        _columns_cache.clear()
+    conn.executescript(_schema_sql())
     conn.execute(
         "INSERT INTO crm_meta(key, value) VALUES ('schema_version', ?) "
         "ON CONFLICT(key) DO NOTHING",

@@ -10,6 +10,8 @@ Formats:
   dashboard_contacts    the v2 dashboard's data/portfolio/contacts documents (the relationship log)
   quickbooks_customers  QuickBooks customers
   fireflies_contacts    Fireflies' contact list
+  network_map           the relationship map page's data (its saved HTML or the JSON of its window.D):
+                        groups, firms, individual contacts, links, and its meeting and email counts as baselines
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from . import identity as ident
 from .db import CRMError, Tx
 
 FORMATS = ("orgs", "people", "dashboard_partners", "dashboard_contacts", "quickbooks_customers",
-           "fireflies_contacts")
+           "fireflies_contacts", "network_map")
 
 TRUE_WORDS = {"y", "yes", "true", "1", "x", "flag", "flagged", "conflict"}
 FALSE_WORDS = {"", "n", "no", "false", "0", "none", "-", "n/a", "na"}
@@ -84,6 +86,8 @@ def load_rows(*, rows=None, path: str | None = None, text: str | None = None) ->
         text = p.read_text(encoding="utf-8-sig")
         if p.suffix.lower() == ".csv":
             return list(csv.DictReader(io.StringIO(text)))
+        if p.suffix.lower() in (".html", ".htm"):
+            return [map_data_from_html(text)]
     if text is None:
         raise CRMError("give rows, path or text")
     stripped = text.lstrip()
@@ -461,6 +465,205 @@ def import_fireflies_contact(tx: Tx, row: dict, *, mapping=None, options=None, s
             "matched_by": res["matched_by"], "email": email}
 
 
+# --- the network map ------------------------------------------------------------------------------
+# The relationship map page holds one object, {orgs, edges, cats, meta}. It is expanded into rows: its
+# groups, then its nodes (firms, and individual contacts drawn as nodes of their own), then its links.
+
+# The map's link codes as org link kinds. "backs" is read as invests: the map does not say who owns what.
+MAP_LINK_KINDS = {"backs": "invests", "dd": "diligence", "svc": "service", "partner": "partner",
+                  "customer": "customer", "board": "board", "deal": "deal_interest", "comp": "competes_with"}
+# Defaults for options.relationship_types: the relationship a group's firms get when they have none yet.
+MAP_RELATIONSHIP_TYPES = {"cpe": "client", "cadv": "client", "port": "portfolio"}
+# Defaults for options.org_kinds: the kind of a firm the CRM does not have yet, by group (else "other").
+MAP_ORG_KINDS = {"cpe": "pe_firm", "inv": "pe_firm", "port": "company", "tgt": "company", "co": "company",
+                 "eco": "company", "ops": "company"}
+
+
+def map_data_from_html(text: str) -> dict:
+    """The map's data object from the page's saved HTML (the JSON assigned to window.D)."""
+    m = re.search(r"window\.D\s*=\s*", text)
+    if not m:
+        raise CRMError("this page has no window.D: save the relationship map page itself, or export its data")
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text, m.end())
+    except ValueError as exc:
+        raise CRMError(f"window.D is not plain JSON: {exc}") from exc
+    if not isinstance(data, dict) or "orgs" not in data:
+        raise CRMError("window.D has no orgs")
+    return data
+
+
+def network_map_rows(rows: list, options: dict | None = None) -> list[dict]:
+    """The map's data object, expanded into category, node and link rows. Rows already expanded pass through."""
+    if not (len(rows) == 1 and isinstance(rows[0], dict) and "orgs" in rows[0]):
+        return rows
+    data, options = rows[0], options or {}
+    nodes = [n for n in data.get("orgs") or [] if isinstance(n, dict) and n.get("id")]
+    lasts = [str(n["last"]) for n in nodes if n.get("last")]
+    through = options.get("through") or (data.get("meta") or {}).get("through") or (max(lasts) if lasts else None)
+    if not through:
+        raise CRMError("give options.through: the date the map's counts run to")
+    out: list[dict] = []
+    for i, (key, label) in enumerate((data.get("cats") or {}).items()):
+        if isinstance(label, dict):
+            label = label.get("label")
+        out.append({"part": "category", "key": key, "label": label or key, "sort": i})
+    by_id = {}
+    for n in nodes:
+        by_id[n["id"]] = {"id": n["id"], "label": n.get("label"), "dom": n.get("dom"), "person": bool(n.get("person"))}
+        out.append({"part": "node", "through": through,
+                    **{k: v for k, v in n.items() if k not in ("logo", "mono", "w", "recency", "cats")}})
+    for e in data.get("edges") or []:
+        out.append({"part": "link", "a": by_id.get(e.get("a")) or {"id": e.get("a")},
+                    "b": by_id.get(e.get("b")) or {"id": e.get("b")}, "k": e.get("k"), "l": e.get("l")})
+    return out
+
+
+def import_network_map(tx: Tx, row: dict, *, mapping=None, options=None, source="network_map", ref="") -> dict:
+    """One row of the expanded map: a category, a node or a link."""
+    part = row.get("part")
+    if part == "category":
+        core.set_category(tx, row.get("key"), row.get("label"), sort=row.get("sort"))
+        return {"action": "category", "key": row.get("key")}
+    if part == "node":
+        return _import_map_node(tx, row, options or {}, source)
+    if part == "link":
+        return _import_map_link(tx, row, source)
+    return {"action": "skipped", "reason": f"unknown part {part!r}"}
+
+
+def _map_org(tx: Tx, ref: dict, source: str) -> int | None:
+    """The CRM org of a map node: the one this source created or matched before, else by domain and name."""
+    row = tx.one("SELECT record_id FROM crm_sources WHERE record_type = 'org' AND source = ? AND source_ref = ? "
+                 "ORDER BY id LIMIT 1", (source, str(ref.get("id"))))
+    if row:
+        return core.canonical_org(tx, row["record_id"])
+    return core.find_org(tx, name=ref.get("label"), domain=ref.get("dom"))
+
+
+def _map_person(tx: Tx, ref: dict, source: str) -> int | None:
+    row = tx.one("SELECT record_id FROM crm_sources WHERE record_type = 'person' AND source = ? AND source_ref = ? "
+                 "ORDER BY id LIMIT 1", (source, str(ref.get("id"))))
+    return core.canonical_person(tx, row["record_id"]) if row else None
+
+
+def _baseline(row: dict, source: str) -> dict:
+    return {"source": source, "source_ref": str(row.get("id")), "through": row["through"],
+            "meetings": _int(row.get("n")) or 0,
+            "emails": _int(row.get("e")) or 0, "first_at": row.get("first") or None,
+            "last_at": row.get("last") or None, "recent": row.get("recent") or [], "note": row.get("note") or None}
+
+
+def _set_map_category(tx: Tx, table: str, rid: int, cat: str | None) -> str | None:
+    """The map's group, unless the record already has another one (an edit in the CRM wins)."""
+    current = tx.get(table, rid)["category"]
+    if cat and not current:
+        tx.update(table, rid, {"category": core.check_category(tx, cat)})
+    return current if current and current != cat else None
+
+
+def _import_map_node(tx: Tx, row: dict, options: dict, source: str) -> dict:
+    label = (row.get("label") or "").strip()
+    nid = str(row.get("id"))
+    cat = (row.get("cat") or "").strip() or None
+    if not label:
+        return {"action": "skipped", "reason": "no label", "node": nid}
+    if row.get("person"):
+        pid = _map_person(tx, row, source)
+        created = False
+        if pid is None:
+            if not ident.name_parts(label):
+                return {"action": "skipped", "reason": "an individual's node needs a full name", "node": nid}
+            r = core.resolve_person(tx, name=label, name_source="import", source=source, source_ref=nid)
+            pid, created = r["person_id"], r["created"]
+        tx.add_source("person", pid, source, nid)
+        kept = _set_map_category(tx, "crm_people", pid, cat)
+        core.set_baseline(tx, "person", pid, **_baseline(row, source))
+        out = {"action": "created" if created else "matched", "person_id": pid, "node": nid}
+        if kept:
+            out["category_kept"] = kept
+        return out
+
+    dom = (row.get("dom") or "").strip() or None
+    existing = _map_org(tx, row, source)
+    kinds = {**MAP_ORG_KINDS, **(options.get("org_kinds") or {})}
+    if existing:
+        oid, created = existing, False
+        if core.find_org(tx, name=label, domain=dom) == oid:
+            # Matching again by domain and name names a placeholder org (one named after its domain) and
+            # keeps the map's label as an alias of a differently named one; it never renames a real name.
+            core.upsert_org(tx, name=label, domains=[dom] if dom else None, source=source, source_ref=nid)
+        elif dom:
+            core.upsert_org(tx, org_id=oid, domains=[dom], source=source, source_ref=nid)
+    else:
+        res = core.upsert_org(tx, name=label, domains=[dom] if dom else None, kind=kinds.get(cat, "other"),
+                              source=source, source_ref=nid)
+        oid, created = res["org_id"], res["created"]
+    tx.add_source("org", oid, source, nid)
+    out: dict = {"action": "created" if created else "matched", "org_id": oid, "node": nid}
+    kept = _set_map_category(tx, "crm_orgs", oid, cat)
+    if kept:
+        out["category_kept"] = kept
+    core.set_baseline(tx, "org", oid, **_baseline(row, source))
+
+    rel_types = options.get("relationship_types", MAP_RELATIONSHIP_TYPES) or {}
+    if cat in rel_types and not tx.one("SELECT 1 FROM crm_relationships WHERE org_id = ?", (oid,)):
+        core.set_relationship(tx, oid, type=rel_types[cat], source=source, source_ref=nid)
+        out["relationship"] = rel_types[cat]
+
+    seen: dict[int, tuple[int, list[str]]] = {}
+    skipped: dict[str, int] = {}
+    for p in row.get("ppl") or []:
+        pname = str(p.get("name") or "").strip()
+        if "@" in pname:
+            email = ident.normalize_email(pname)
+            domain = ident.split_email(email)[1] if email else ""
+            if not email or "." not in (domain or "") or "*" in email or "…" in email:
+                skipped["partial_email"] = skipped.get("partial_email", 0) + 1
+                continue
+            r = core.resolve_person(tx, emails=[email], org_id=oid, name_source="import", source=source,
+                                    source_ref=nid)
+        elif ident.name_parts(pname):
+            r = core.resolve_person(tx, name=pname, name_source="import", org_id=oid, source=source,
+                                    source_ref=nid)
+        else:
+            skipped["first_name_only"] = skipped.get("first_name_only", 0) + 1
+            continue
+        if not r["person_id"]:
+            skipped["not_a_person"] = skipped.get("not_a_person", 0) + 1
+            continue
+        # One person can be listed twice on a node (by name and by address): their counts add up.
+        meetings, notes = seen.get(r["person_id"], (0, []))
+        note = str(p.get("r") or "").strip()
+        seen[r["person_id"]] = (meetings + (_int(p.get("n")) or 0), notes + [note] if note and note not in notes
+                                else notes)
+    for pid, (meetings, notes) in seen.items():
+        core.set_baseline(tx, "person", pid, source=source, source_ref=nid, through=row["through"],
+                          meetings=meetings, note="; ".join(notes) or None)
+    out["people"] = len(seen)
+    if skipped:
+        out["people_skipped"] = skipped
+    return out
+
+
+def _import_map_link(tx: Tx, row: dict, source: str) -> dict:
+    a, b = row.get("a") or {}, row.get("b") or {}
+    if a.get("person") or b.get("person"):
+        return {"action": "skipped", "reason": "a link to an individual's node is not an org link",
+                "link": f"{a.get('id')}->{b.get('id')}"}
+    from_id, to_id = _map_org(tx, a, source), _map_org(tx, b, source)
+    if from_id is None or to_id is None:
+        return {"action": "skipped", "reason": "a node of this link was not imported",
+                "link": f"{a.get('id')}->{b.get('id')}"}
+    if from_id == to_id:
+        return {"action": "skipped", "reason": "both ends are one org in the CRM",
+                "link": f"{a.get('id')}->{b.get('id')}"}
+    kind = MAP_LINK_KINDS.get(str(row.get("k") or ""), "other")
+    lid = core.add_org_link(tx, from_id, to_id, kind=kind, label=(row.get("l") or "").strip() or None,
+                            source=source)
+    return {"action": "linked", "link_id": lid, "kind": kind}
+
+
 IMPORTERS: dict[str, tuple[Callable, str]] = {
     "orgs": (import_org_row, "import"),
     "people": (import_person_row, "import"),
@@ -468,7 +671,10 @@ IMPORTERS: dict[str, tuple[Callable, str]] = {
     "dashboard_contacts": (import_dashboard_contact, "dashboard"),
     "quickbooks_customers": (import_quickbooks_customer, "quickbooks"),
     "fireflies_contacts": (import_fireflies_contact, "fireflies"),
+    "network_map": (import_network_map, "network_map"),
 }
+# Formats whose input is one document, expanded into rows before the import.
+EXPANDERS: dict[str, Callable] = {"network_map": network_map_rows}
 
 
 def run_import(crm, fmt: str, rows: list[dict], *, caller: str, dry_run: bool = True, mapping: dict | None = None,
@@ -477,6 +683,8 @@ def run_import(crm, fmt: str, rows: list[dict], *, caller: str, dry_run: bool = 
         raise CRMError(f"format must be one of {list(IMPORTERS)}")
     fn, default_source = IMPORTERS[fmt]
     source = source or default_source
+    if fmt in EXPANDERS:
+        rows = EXPANDERS[fmt](rows, options)
     results, errors = [], []
     with crm.write(caller, f"crm_import:{fmt}", dry_run=dry_run) as tx:
         for i, row in enumerate(rows):
@@ -497,12 +705,17 @@ def run_import(crm, fmt: str, rows: list[dict], *, caller: str, dry_run: bool = 
         summary.setdefault(c["table"], {}).setdefault(c["op"], 0)
         summary[c["table"]][c["op"]] += 1
     actions: dict[str, int] = {}
+    skipped: dict[str, int] = {}
     for r in results:
         actions[r["action"]] = actions.get(r["action"], 0) + 1
+        for why, n in (r.get("people_skipped") or {}).items():
+            skipped[why] = skipped.get(why, 0) + n
     out = {
         "dry_run": dry_run, "format": fmt, "rows": len(rows), "actions": actions, "errors": errors,
         "changes_by_table": summary, "row_results": results[:show_rows],
     }
+    if skipped:
+        out["people_skipped"] = skipped
     if dry_run:
         out["note"] = "Nothing was written. Run again with dry_run=false to apply."
     else:

@@ -79,7 +79,7 @@ Caller names starting with `sync` are reserved for the sync jobs.
 The CLI mirrors the tools and prints JSON: `crm search`, `crm org`, `crm person`, `crm due`,
 `crm pipeline`, `crm snapshot [--collection contacts]`, `crm can-contact`, `crm paths`,
 `crm attribution`, `crm import`, `crm sync`, `crm review`, `crm undo`, `crm check`, `crm stats`,
-`crm export-page` (every relationship as flat rows, with the code that made them, for a dashboard page).
+`crm export-page` and `crm map-logos` (the CRM page's data; see below).
 
 ## Callers and data zones
 
@@ -136,7 +136,9 @@ note the check would have refused. The CRM never sends anything: outreach stays 
 | `crm_relationships` | The owner's relationship to an org or to a person (one of `org_id`, `person_id`): type, tier, stage, cadence, next step and due date, audience (`board`, `sponsor`, `ceo`, `network`), `referred_by_person_id`, PE owner, QuickBooks customer IDs |
 | `crm_opportunities` | One sale of one offer to one org: offer, stage (`identified`, `qualified`, `proposal`, `won`, `lost`), value, source, `origin_touch_id`, opened, closed |
 | `crm_stage_history` | Every stage change of a relationship or opportunity: from, to, when, by whom, the touch that caused it |
-| `crm_org_links` | Org-to-org facts: `owns`, `placed_owner`, `co_invests`, `competes_with`, `refers`, `other`, with start and end dates and source |
+| `crm_org_links` | Org-to-org facts: `owns`, `placed_owner`, `co_invests`, `invests`, `board`, `customer`, `partner`, `service`, `diligence`, `deal_interest`, `competes_with`, `refers`, `other`, with a label, start and end dates and source |
+| `crm_categories` | The network map's groups (key, label, order); an org or person with a `category` is a node of the map |
+| `crm_baselines` | Contact a source counted as totals up to a date (the map's meetings, sent emails, first and last contact, recent subject lines), one row per record and map node; reads add the CRM's own touches after that date |
 | `crm_outbound` | Notes agents prepared: person, org, format, trigger (`cadence`, `event`, `request`), agent, status (`prepared`, `edited`, `sent`, `not_sent`), subject, Gmail draft, message and thread IDs, sent and reply touches |
 | `crm_conflicts` | The conflicts register: org, kind (`diligence_target`, `past_diligence_subject`, `portfolio_competitor`, `sponsor_exclusivity`, `other`), against which org, blocks (`outreach`, `offers`, `all`), until, source |
 | `crm_touches` | Every interaction, one row per person; `event_key` groups the rows of one interaction |
@@ -154,7 +156,8 @@ belongs to exactly one record; the link kind the brief calls "placed" plus the o
 the brief's sixteen, as do the dashboard snapshot, review queue, import and undo; triggers add
 `request` for notes the owner asked for; and `crm_outbound` also keeps the subject, message ID,
 thread ID and sent time, which sync_drafts needs to match drafts to sends. The schema version is in
-`crm_meta`; a database from an earlier version is refused with instructions to rebuild it.
+`crm_meta`; a version 2 database is migrated in place, and one from the first build is refused with
+instructions to rebuild it.
 
 ## Identity rules
 
@@ -216,19 +219,29 @@ Each step is a dry run first; read the diff, then apply.
    each person gets a person-level relationship keeping type, cadence, next step and follow-up date;
    the to-do stays on the dashboard and only its ID is kept. Then retire the relationship-log upkeep
    task's writes and have the dashboard read `crm_dashboard_snapshot(collection="contacts")`.
-4. **Fireflies contacts.** `crm_import(format="fireflies_contacts", rows=[{"email": ...}, ...])`.
-5. **QuickBooks.** `crm_import(format="quickbooks_customers", ...)`, then the `quickbooks` job for invoices.
+4. **Relationship map.** Save the map page's HTML on the CRM's machine (or its `window.D` as JSON),
+   then `crm import network_map map.html --options '{"through": "YYYY-MM-DD"}'`, where the date is the
+   one its counts run to, and again with `--apply`. Its groups become categories, its meeting and email
+   counts baselines through that date, its ties org links, and its people with a full name or address
+   join their firm; first names alone and partial addresses are skipped and counted. Firms in its client
+   and board-seat groups get a client or portfolio relationship when they have none. A firm's last
+   contact on the map counts as a touch, so the due list does not call it never touched.
+   `crm map-logos map.html logos.json` copies its logos once, for the page.
+5. **Fireflies contacts.** `crm_import(format="fireflies_contacts", rows=[{"email": ...}, ...])`.
+6. **QuickBooks.** `crm_import(format="quickbooks_customers", ...)`, then the `quickbooks` job for invoices.
    "Sample Customer" is skipped; customers whose names normalize alike land on one org.
-6. **Prospect sheet.** Export to CSV, then
+7. **Prospect sheet.** Export to CSV, then
    `crm import orgs prospects.csv --options '{"default_kind": "company"}' --mapping '{...}'`.
    Only tiers A and B get a prospect relationship; the conflict column sets the org's conflict flag.
-7. **Conflicts register.** Enter diligence targets, past diligence subjects, competitors of portfolio
+8. **Conflicts register.** Enter diligence targets, past diligence subjects, competitors of portfolio
    companies and sponsor exclusivities with `crm_set_conflict`. They stay in the database only.
-8. **Apple Contacts.** The `messages` job adds phones for people already in the CRM; nothing else is imported.
-9. **Drafts.** Point the `drafts` provider at the drafting log and Gmail, run it once with `--dry-run`,
+9. **Apple Contacts.** The `messages` job adds phones for people already in the CRM; nothing else is imported.
+10. **Drafts.** Point the `drafts` provider at the drafting log and Gmail, run it once with `--dry-run`,
    then hourly.
-10. **Cutover.** The brief writes `crm_dashboard_snapshot` to the dashboard and uses `crm_due` for the
+11. **Cutover.** The brief writes `crm_dashboard_snapshot` to the dashboard and uses `crm_due` for the
     Monday list; stop writing `data/portfolio/partners` and `data/portfolio/contacts` by hand.
+12. **The CRM page.** Put the page's link in `crm.toml` (`[page] artifact`) and set up its daily
+    refresh (below).
 
 `crm check` runs the acceptance checks that need no outside data: every merged record has a merge
 log entry, no duplicate people among the 20 most-contacted addresses, the dashboard import count
@@ -236,6 +249,26 @@ log entry, no duplicate people among the 20 most-contacted addresses, the dashbo
 (`--expect-contacts N`), and a stage history entry for every opportunity's current stage. The tests
 cover the brief's outreach checks: a second agent asking within 14 days is refused, and a meeting
 booked after a sponsor note shows the note, the reply and the meeting in `crm_attribution`.
+
+## The CRM page
+
+A claude.ai dashboard page reads the CRM through files that `crm export-page DIR` writes, each
+`{rows, meta}` with the code that made the rows:
+
+| File | Tab | Rows |
+|---|---|---|
+| `relationships.json` | Due list and pipeline | Every relationship, firm or person: type, stage, cadence, last touch, days over, next step |
+| `network_firms.json` | Network | Every node of the map (an org or person with a category): group, relationship, meetings, sent emails, first and last contact, recency, recent subject lines |
+| `network_people.json` | Network | The people at each firm node, with their meetings and last contact |
+| `network_links.json` | Network | Ties between two nodes, with the map's code for each kind |
+
+Network counts are the map's baselines through their date plus the CRM's meetings and sent email after
+it, one per interaction; recency is Active within 60 days, Recent within 183, else Dormant. Logos are a
+fixed file made once by `crm map-logos`. No phones, and email addresses only as the name of a person the
+CRM has no name for. Everyone who can open the page can read these files.
+
+A scheduled task in the Claude desktop app on the Mac mini refreshes the page daily: install the CRM
+there, set `[page] artifact`, and paste the prompt in [deploy/page-refresh-task.md](deploy/page-refresh-task.md).
 
 ## Guardrails
 

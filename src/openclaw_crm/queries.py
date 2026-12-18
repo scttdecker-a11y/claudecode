@@ -11,6 +11,7 @@ see are left out in SQL, so counts and lists agree; the tools also pass results 
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import date
@@ -144,17 +145,41 @@ def primary_org_id(conn, pid: int) -> int | None:
 
 
 def last_touch_by_org(conn, access: Access | None = None) -> dict[int, dict]:
+    """The latest touch of each org, or its baseline's last contact when that is later (or there is no touch)."""
     zw, zp = zone_sql("t", access)
     rows = conn.execute(f"SELECT org_id, MAX(at_ts) AS at_ts, at, channel, direction, subject, person_id, source "
                         f"FROM crm_touches t WHERE org_id IS NOT NULL AND {zw} GROUP BY org_id", zp).fetchall()
-    return {r["org_id"]: dict(r) for r in rows}
+    return _with_baselines({r["org_id"]: dict(r) for r in rows}, baseline_last(conn, "org", access))
 
 
 def last_touch_by_person(conn, access: Access | None = None) -> dict[int, dict]:
     zw, zp = zone_sql("t", access)
     rows = conn.execute(f"SELECT person_id, MAX(at_ts) AS at_ts, at, channel, direction, subject, source "
                         f"FROM crm_touches t WHERE person_id IS NOT NULL AND {zw} GROUP BY person_id", zp).fetchall()
-    return {r["person_id"]: dict(r) for r in rows}
+    return _with_baselines({r["person_id"]: dict(r) for r in rows}, baseline_last(conn, "person", access))
+
+
+def baseline_last(conn, record_type: str, access: Access | None = None) -> dict[int, dict]:
+    """{record_id: last contact} from baselines, the counts a source such as the network map gave up to a date.
+
+    Read as a touch on channel 'other' at noon of that day, with no subject."""
+    table = "crm_orgs" if record_type == "org" else "crm_people"
+    zw, zp = zone_sql("r", access)
+    out = {}
+    for b in conn.execute(f"SELECT b.record_id, b.source, MAX(b.last_at) AS last_at FROM crm_baselines b "
+                          f"JOIN {table} r ON r.id = b.record_id WHERE b.record_type = ? AND b.last_at IS NOT NULL "
+                          f"AND {zw} GROUP BY b.record_id", (record_type, *zp)):
+        at, ts = timeutil.to_store(f"{b['last_at']}T12:00:00")
+        out[b["record_id"]] = {"at_ts": ts, "at": at, "channel": "other", "direction": None, "subject": None,
+                               "person_id": None, "source": b["source"]}
+    return out
+
+
+def _with_baselines(touches: dict[int, dict], baselines: dict[int, dict]) -> dict[int, dict]:
+    for rid, b in baselines.items():
+        if rid not in touches or (touches[rid]["at_ts"] or 0) < b["at_ts"]:
+            touches[rid] = b
+    return touches
 
 
 def _last_touch_view(conn, lt: dict | None) -> dict | None:
@@ -912,3 +937,136 @@ def _contacts_snapshot(conn, *, types, as_of: date, access) -> dict:
         docs.append({"id": _dashboard_slug(conn, "person", pid, r["full_name"], "contacts/"), "person_id": pid,
                      "data": data})
     return {"as_of": as_of.isoformat(), "collection": "contacts", "count": len(docs), "docs": docs}
+
+
+# --- the network map ------------------------------------------------------------------------------
+# Firms and individuals with a category are the map's nodes; their links, people and contact counts are
+# read from the CRM each time, so the map follows the syncs.
+
+RECENCY_ACTIVE_DAYS = 60
+RECENCY_RECENT_DAYS = 183
+# Org link kinds as the map's link codes, which its page styles.
+MAP_LINK_CODES = {"owns": "backs", "co_invests": "backs", "invests": "backs", "diligence": "dd", "service": "svc",
+                  "refers": "svc", "partner": "partner", "other": "partner", "customer": "customer",
+                  "board": "board", "placed_owner": "board", "deal_interest": "deal", "competes_with": "comp"}
+
+
+def recency(days: int | None) -> str:
+    """Active within 60 days, Recent within 183, else Dormant; No contact found without any contact."""
+    if days is None:
+        return "No contact found"
+    if days <= RECENCY_ACTIVE_DAYS:
+        return "Active"
+    return "Recent" if days <= RECENCY_RECENT_DAYS else "Dormant"
+
+
+def contact_counts(conn, record_type: str, access: Access | None = None) -> dict[int, dict]:
+    """{record_id: {meetings, emails, first, last, recent}} for orgs or people.
+
+    A record's baselines are added together, then its touches after the latest baseline's `through` date
+    are counted on top: meetings, and email the owner sent (one per interaction, however many people it
+    reached). Without a baseline every touch counts. recent holds subject lines, newest first."""
+    col = "org_id" if record_type == "org" else "person_id"
+    out: dict[int, dict] = {}
+    for b in conn.execute("SELECT * FROM crm_baselines WHERE record_type = ? ORDER BY last_at DESC",
+                          (record_type,)):
+        c = out.setdefault(b["record_id"], {"meetings": 0, "emails": 0, "first": None, "last": None,
+                                            "recent": [], "through": None, "notes": []})
+        c["meetings"] += b["meetings"]
+        c["emails"] += b["emails"]
+        c["first"] = min(d for d in (c["first"], b["first_at"]) if d) if (c["first"] or b["first_at"]) else None
+        c["last"] = max(d for d in (c["last"], b["last_at"]) if d) if (c["last"] or b["last_at"]) else None
+        c["through"] = max(c["through"] or "", b["through"])
+        c["recent"] += [s for s in json.loads(b["recent"] or "[]") if s not in c["recent"]]
+        if b["note"] and b["note"] not in c["notes"]:
+            c["notes"].append(b["note"])
+    zw, zp = zone_sql("t", access)
+    for t in conn.execute(f"SELECT {col} AS rid, channel, direction, substr(at, 1, 10) AS day, subject, event_key, "
+                          f"at_ts FROM crm_touches t WHERE {col} IS NOT NULL AND {zw} ORDER BY at_ts DESC", zp):
+        c = out.setdefault(t["rid"], {"meetings": 0, "emails": 0, "first": None, "last": None, "recent": [],
+                                      "through": None, "notes": []})
+        if c["through"] and t["day"] <= c["through"]:
+            continue
+        seen = c.setdefault("_events", set())
+        if t["event_key"] in seen:
+            continue
+        seen.add(t["event_key"])
+        if t["channel"] == "meeting":
+            c["meetings"] += 1
+        elif t["channel"] == "email" and t["direction"] in ("out", "both"):
+            c["emails"] += 1
+        c["first"] = min(c["first"] or t["day"], t["day"])
+        c["last"] = max(c["last"] or t["day"], t["day"])
+        if t["subject"] and t["channel"] in ("meeting", "email") and t["subject"] not in c["recent"]:
+            c.setdefault("_new", []).append(t["subject"])
+    for c in out.values():
+        c["recent"] = (c.pop("_new", []) + c["recent"])[:3]
+        c.pop("_events", None)
+    return out
+
+
+def network_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = None) -> dict[str, list[dict]]:
+    """The network map as flat rows: {firms, people, links}.
+
+    firms: one per node (an org or person with a category), with its group, relationship, counts and recency.
+    people: the people at each firm node, with their own meeting counts. links: org links between two nodes.
+    No emails or phones, except as the name of a person the CRM has no name for; do_not_contact people are
+    left out of the people list."""
+    as_of = _as_of(as_of)
+    cats = {r["key"]: dict(r) for r in conn.execute("SELECT key, label, sort FROM crm_categories")}
+    org_counts, person_counts = contact_counts(conn, "org", access), contact_counts(conn, "person", access)
+    org_last, person_last = last_touch_by_org(conn, access), last_touch_by_person(conn, access)
+
+    def node(key, record, name, domain, cat, rel, counts, lt, people) -> dict:
+        c = counts or {"meetings": 0, "emails": 0, "first": None, "last": None, "recent": [], "notes": [],
+                       "through": None}
+        last = max(d for d in (c["last"], _touch_date(lt["at_ts"]) if lt else None) if d) \
+            if (c["last"] or lt) else None
+        days = (as_of - timeutil.parse_date(last)).days if last else None
+        cat_row = cats.get(cat) or {"label": cat, "sort": 99}
+        return {"key": key, "record": record, "name": name or "", "domain": domain or "", "category": cat,
+                "category_label": cat_row["label"], "category_sort": cat_row["sort"], "relationship": rel or "",
+                "client": rel == "client", "meetings": c["meetings"], "emails": c["emails"],
+                "weight": round(c["meetings"] + c["emails"] / 3, 2), "first": c["first"] or "", "last": last or "",
+                "days_since": days, "recency": recency(days), "recent": "\n".join(c["recent"]),
+                "note": "; ".join(c["notes"]), "people": people, "counted_through": c.get("through") or "",
+                "as_of": as_of.isoformat()}
+
+    zo, zop = zone_sql("o", access)
+    firms, people, node_ids = [], [], set()
+    for o in conn.execute(f"SELECT o.id, o.name, o.category, r.type AS rel, "
+                          f"(SELECT domain FROM crm_org_domains d WHERE d.org_id = o.id ORDER BY d.id LIMIT 1) AS dom "
+                          f"FROM crm_orgs o LEFT JOIN crm_relationships r ON r.org_id = o.id "
+                          f"WHERE o.category IS NOT NULL AND o.merged_into_id IS NULL AND {zo} ORDER BY o.name", zop):
+        node_ids.add(o["id"])
+        staff = []
+        for p in conn.execute(f"SELECT DISTINCT p.id, p.full_name, a.role, "
+                              f"(SELECT email FROM crm_person_emails e WHERE e.person_id = p.id ORDER BY e.id LIMIT 1)"
+                              f" AS email FROM crm_affiliations a JOIN crm_people p ON p.id = a.person_id "
+                              f"WHERE a.org_id = ? AND a.end_date IS NULL AND p.merged_into_id IS NULL "
+                              f"AND p.do_not_contact = 0 AND {zone_sql('p', access)[0]}",
+                              (o["id"], *zone_sql("p", access)[1])):
+            c = person_counts.get(p["id"]) or {"meetings": 0, "emails": 0, "last": None, "notes": []}
+            lt = person_last.get(p["id"])
+            last = max(d for d in (c["last"], _touch_date(lt["at_ts"]) if lt else None) if d) \
+                if (c["last"] or lt) else None
+            staff.append({"key": f"org-{o['id']}-person-{p['id']}", "node": f"org-{o['id']}",
+                          "name": p["full_name"] or p["email"] or "", "role": p["role"] or "; ".join(c["notes"]),
+                          "meetings": c["meetings"], "emails": c["emails"], "last": last or ""})
+        staff.sort(key=lambda s: (-s["meetings"], -s["emails"], s["name"].lower()))
+        people += staff
+        firms.append(node(f"org-{o['id']}", "firm", o["name"], o["dom"], o["category"], o["rel"],
+                          org_counts.get(o["id"]), org_last.get(o["id"]), len(staff)))
+    zp_sql, zp_params = zone_sql("p", access)
+    for p in conn.execute(f"SELECT p.id, p.full_name, p.category, r.type AS rel FROM crm_people p "
+                          f"LEFT JOIN crm_relationships r ON r.person_id = p.id WHERE p.category IS NOT NULL "
+                          f"AND p.merged_into_id IS NULL AND {zp_sql} ORDER BY p.full_name", zp_params):
+        firms.append(node(f"person-{p['id']}", "person", p["full_name"], "", p["category"], p["rel"],
+                          person_counts.get(p["id"]), person_last.get(p["id"]), 0))
+    links = []
+    for k in conn.execute("SELECT * FROM crm_org_links WHERE to_org_id IS NOT NULL AND end_date IS NULL ORDER BY id"):
+        a, b = canonical_org(conn, k["from_org_id"]), canonical_org(conn, k["to_org_id"])
+        if a in node_ids and b in node_ids and a != b:
+            links.append({"key": f"link-{k['id']}", "a": f"org-{a}", "b": f"org-{b}", "kind": k["kind"],
+                          "code": MAP_LINK_CODES.get(k["kind"], "partner"), "label": k["label"] or ""})
+    return {"firms": firms, "people": people, "links": links}
