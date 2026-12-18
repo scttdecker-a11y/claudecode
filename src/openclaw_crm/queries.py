@@ -1070,3 +1070,130 @@ def network_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None 
             links.append({"key": f"link-{k['id']}", "a": f"org-{a}", "b": f"org-{b}", "kind": k["kind"],
                           "code": MAP_LINK_CODES.get(k["kind"], "partner"), "label": k["label"] or ""})
     return {"firms": firms, "people": people, "links": links}
+
+
+# --- lists for the UI -------------------------------------------------------------------------------
+
+def org_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = None) -> list[dict]:
+    """Every org as one flat row for a table: kind, first domain, map group, relationship, last touch, due,
+    current people and open opportunities."""
+    as_of = _as_of(as_of)
+    last = last_touch_by_org(conn, access)
+    zo, zop = zone_sql("o", access)
+    zp, zpp = zone_sql("p", access)
+    zx, zxp = zone_sql("x", access)
+    sql = (f"SELECT o.id, o.name, o.kind, o.segment, o.hq, o.tags, o.category, o.zone, o.zone_org_id, "
+           f"c.label AS category_label, r.type, r.tier, r.stage, r.cadence_days, r.next_step, r.next_step_due, "
+           f"{conflict_sql('o', as_of)} AS conflict, "
+           f"(SELECT domain FROM crm_org_domains d WHERE d.org_id = o.id ORDER BY d.id LIMIT 1) AS domain, "
+           f"(SELECT COUNT(DISTINCT a.person_id) FROM crm_affiliations a JOIN crm_people p ON p.id = a.person_id "
+           f" WHERE a.org_id = o.id AND a.end_date IS NULL AND p.merged_into_id IS NULL AND {zp}) AS people, "
+           f"(SELECT COUNT(*) FROM crm_opportunities x WHERE x.org_id = o.id AND x.stage NOT IN ('won', 'lost') "
+           f" AND {zx}) AS open_opportunities "
+           f"FROM crm_orgs o LEFT JOIN crm_relationships r ON r.org_id = o.id "
+           f"LEFT JOIN crm_categories c ON c.key = o.category "
+           f"WHERE o.merged_into_id IS NULL AND {zo} ORDER BY o.name COLLATE NOCASE")
+    out = []
+    for r in conn.execute(sql, (*zpp, *zxp, *zop)):
+        lt = last.get(r["id"])
+        days = timeutil.days_since(lt["at_ts"], as_of) if lt else None
+        is_due, overdue = due_state(days, r["cadence_days"]) if r["type"] else (False, None)
+        out.append(_zone_keys({
+            "id": r["id"], "name": r["name"], "kind": r["kind"], "domain": r["domain"], "segment": r["segment"],
+            "hq": r["hq"], "tags": json.loads(r["tags"] or "[]"), "category": r["category"],
+            "category_label": r["category_label"] or r["category"], "type": r["type"], "tier": r["tier"],
+            "stage": r["stage"], "cadence_days": r["cadence_days"], "next_step": r["next_step"],
+            "next_step_due": r["next_step_due"], "conflict": bool(r["conflict"]),
+            "last_touch": _touch_date(lt["at_ts"]) if lt else None, "last_channel": lt["channel"] if lt else None,
+            "days_since": days, "recency": recency(days), "due": is_due, "overdue_by_days": overdue,
+            "people": r["people"], "open_opportunities": r["open_opportunities"]}, r))
+    return out
+
+
+def person_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = None) -> list[dict]:
+    """Every person as one flat row for a table: title, current org, email (work first), relationship,
+    last touch and due. No phones."""
+    as_of = _as_of(as_of)
+    last = last_touch_by_person(conn, access)
+    zo, zop = zone_sql("o", access)
+    orgs = {r["id"]: r["name"] for r in conn.execute(
+        f"SELECT o.id, o.name FROM crm_orgs o WHERE o.merged_into_id IS NULL AND {zo}", zop)}
+    zp, zpp = zone_sql("p", access)
+    sql = (f"SELECT p.id, p.full_name, p.title, p.do_not_contact, p.tags, p.zone, p.zone_org_id, "
+           f"r.type, r.tier, r.stage, r.cadence_days, r.next_step, r.next_step_due, "
+           f"(SELECT email FROM crm_person_emails e WHERE e.person_id = p.id ORDER BY e.kind = 'work' DESC, e.id "
+           f" LIMIT 1) AS email, "
+           f"(SELECT a.org_id FROM crm_affiliations a WHERE a.person_id = p.id AND a.end_date IS NULL "
+           f" ORDER BY a.is_primary DESC, a.id LIMIT 1) AS org_id, "
+           f"(SELECT a.role FROM crm_affiliations a WHERE a.person_id = p.id AND a.end_date IS NULL "
+           f" ORDER BY a.is_primary DESC, a.id LIMIT 1) AS role "
+           f"FROM crm_people p LEFT JOIN crm_relationships r ON r.person_id = p.id "
+           f"WHERE p.merged_into_id IS NULL AND {zp} ORDER BY p.full_name IS NULL, p.full_name COLLATE NOCASE")
+    out = []
+    for r in conn.execute(sql, zpp):
+        lt = last.get(r["id"])
+        days = timeutil.days_since(lt["at_ts"], as_of) if lt else None
+        is_due, overdue = due_state(days, r["cadence_days"]) if r["type"] else (False, None)
+        org_id = r["org_id"] if r["org_id"] in orgs else None
+        out.append(_zone_keys({
+            "id": r["id"], "name": r["full_name"], "title": r["title"], "role": r["role"] if org_id else None,
+            "email": r["email"], "org_id": org_id, "org": orgs.get(org_id), "tags": json.loads(r["tags"] or "[]"),
+            "do_not_contact": bool(r["do_not_contact"]), "type": r["type"], "tier": r["tier"], "stage": r["stage"],
+            "cadence_days": r["cadence_days"], "next_step": r["next_step"], "next_step_due": r["next_step_due"],
+            "last_touch": _touch_date(lt["at_ts"]) if lt else None, "last_channel": lt["channel"] if lt else None,
+            "days_since": days, "recency": recency(days), "due": is_due, "overdue_by_days": overdue}, r))
+    return out
+
+
+def opportunity_rows(conn: sqlite3.Connection, *, access: Access | None = None) -> list[dict]:
+    """Every opportunity, open and closed, with its org and person names."""
+    zx, zxp = zone_sql("x", access)
+    zo, zop = zone_sql("o", access)
+    rows = conn.execute(f"SELECT x.*, o.name AS org_name FROM crm_opportunities x JOIN crm_orgs o ON o.id = x.org_id "
+                        f"WHERE {zx} AND {zo} ORDER BY x.closed IS NOT NULL, x.opened DESC, x.id DESC",
+                        (*zxp, *zop)).fetchall()
+    out = []
+    for r in rows:
+        person = person_ref(conn, r["person_id"])
+        if person and access is not None and not access.sees(person.get("zone"), person.get("zone_org_id")):
+            person = None
+        out.append(_zone_keys({"id": r["id"], "org_id": r["org_id"], "org": r["org_name"], "person": person,
+                               "offer": r["offer"], "stage": r["stage"], "value": r["value"], "source": r["source"],
+                               "opened": r["opened"], "closed": r["closed"], "notes": r["notes"]}, r))
+    return out
+
+
+def activity(conn: sqlite3.Connection, *, limit: int = 30, upcoming_days: int = 14,
+             access: Access | None = None) -> dict:
+    """Recent touches across the CRM, newest first, one per interaction (a meeting with three people is one
+    item), and the meetings booked in the next upcoming_days. Subject lines only."""
+    now_ts = int(timeutil.now().timestamp())
+    horizon = now_ts + upcoming_days * 86400
+    zt, ztp = zone_sql("t", access)
+    zo, zop = zone_sql("o", access)
+    orgs = {r["id"]: r["name"] for r in conn.execute(f"SELECT o.id, o.name FROM crm_orgs o WHERE {zo}", zop)}
+    zp, zpp = zone_sql("p", access)
+    people = {r["id"]: r["full_name"] for r in conn.execute(f"SELECT p.id, p.full_name FROM crm_people p WHERE {zp}",
+                                                            zpp)}
+
+    def collect(where: str, params: tuple, order: str, n: int) -> list[dict]:
+        items: dict[str, dict] = {}
+        for t in conn.execute(f"SELECT * FROM crm_touches t WHERE {where} AND {zt} ORDER BY at_ts {order}, id {order}",
+                              (*params, *ztp)):
+            item = items.get(t["event_key"])
+            if item is None:
+                if len(items) >= n:
+                    break
+                item = items[t["event_key"]] = {
+                    "id": t["id"], "at": t["at"], "date": _touch_date(t["at_ts"]), "channel": t["channel"],
+                    "direction": t["direction"], "subject": t["subject"], "source": t["source"], "orgs": [],
+                    "people": []}
+            if t["org_id"] in orgs and not any(o["id"] == t["org_id"] for o in item["orgs"]):
+                item["orgs"].append({"id": t["org_id"], "name": orgs[t["org_id"]]})
+            if t["person_id"] in people and not any(p["id"] == t["person_id"] for p in item["people"]):
+                item["people"].append({"id": t["person_id"], "name": people[t["person_id"]]})
+        return list(items.values())
+
+    return {"recent": collect("t.at_ts <= ?", (now_ts,), "DESC", limit),
+            "upcoming": collect("t.at_ts > ? AND t.at_ts <= ? AND t.channel = 'meeting'", (now_ts, horizon),
+                                "ASC", limit)}

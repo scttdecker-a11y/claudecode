@@ -3,7 +3,8 @@
 A small, local, agent-first CRM: one system of record for organizations, people, affiliations,
 relationships (with firms, and with people directly: advised CEOs, referral sources, fellow advisors),
 touches, opportunities and the notes agents prepare. Agents read and write it through MCP tools; the
-daily brief, the dashboard, chat sessions and the 2027 agents all go through those tools. There is no UI.
+daily brief, the dashboard, chat sessions and the 2027 agents all go through those tools. For the owner
+there is a local web app, `crm ui`, built on the same tools.
 
 - **Storage:** one SQLite file (`crm.db`) next to OpenClaw's `ie.db`, backed up and rebuilt on its own.
 - **Interface:** 19 MCP tools (`crm_*`), registered on the existing `openclaw-ie` server or run standalone.
@@ -79,7 +80,7 @@ Caller names starting with `sync` are reserved for the sync jobs.
 The CLI mirrors the tools and prints JSON: `crm search`, `crm org`, `crm person`, `crm due`,
 `crm pipeline`, `crm snapshot [--collection contacts]`, `crm can-contact`, `crm paths`,
 `crm attribution`, `crm import`, `crm sync`, `crm review`, `crm undo`, `crm check`, `crm stats`,
-`crm export-page` and `crm map-logos` (the CRM page's data; see below).
+`crm export-page` and `crm map-logos` (the CRM page's data; see below), and `crm ui` (the web app).
 
 ## Callers and data zones
 
@@ -269,6 +270,38 @@ CRM has no name for. Everyone who can open the page can read these files.
 
 A scheduled task in the Claude desktop app on the Mac mini refreshes the page daily: install the CRM
 there, set `[page] artifact`, and paste the prompt in [deploy/page-refresh-task.md](deploy/page-refresh-task.md).
+
+## The web app
+
+`crm ui` serves a web app for the owner on this machine only (127.0.0.1, port 8765 by default) and prints
+a link to open it. It is laid out like the familiar sales CRMs:
+
+- **Today:** who is past their touch cadence (sponsors first, with who to reach at each firm), next steps
+  with a Done button, meetings coming up, recent activity, open opportunities and the review count.
+- **Companies and People:** sortable tables with filters (relationship, tier, stage, group, recency, due only).
+- **Record pages:** a stage path across the top; the relationship's properties (type, tier, stage,
+  cadence, next step, audience, notes) edited in place; details; a composer to log a call, meeting,
+  email or text; the timeline; opportunities; ties to other firms; people; warm paths; conflicts; and,
+  for a person, whether agents may prepare a note to them today and why not.
+- **Pipeline:** relationships as cards grouped by stage, type or tier; drag a card to change it. A red
+  edge means a relationship is past its cadence.
+- **Opportunities:** a board by stage with the value in each column; drag to move a sale along.
+- **Review queue** (same, moved firms, different) and **Changes**, where any batch can be undone.
+- ⌘K (or /) searches companies and people and runs commands; every change shows a toast with Undo.
+
+Every read and write goes through the tool functions, as the caller given by `--caller` (default: the
+first of `human_callers`), so the change log, undo, data zones and the do-not-contact rule all apply.
+
+Safety: the app listens on the loopback address only and refuses other `Host` headers. The printed link
+carries a random token (or `CRM_UI_TOKEN`); opening it sets an HttpOnly, SameSite=Strict cookie that every
+other request needs. API calls are JSON POSTs with a custom header, so another site cannot make them.
+Data reaches the page as text only, under a Content-Security-Policy that allows this origin's scripts
+alone; no CDN, no build step. To use it from a laptop, forward the port: `ssh -L 8765:127.0.0.1:8765
+mac-mini`, then open the printed link.
+
+```bash
+crm ui --open                 # or: crm ui --port 8800 --caller assistant (an agent's view)
+```
 
 ## Guardrails
 

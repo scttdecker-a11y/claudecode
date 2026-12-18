@@ -20,6 +20,8 @@ sync jobs. No UI. Read README.md for the design; this file is the working rules.
 - `tools.py`: the MCP tools (docstrings are what agents read: keep them accurate and short).
 - `cli.py`: the same operations from a shell, plus `check`, `openclaw-describe`, `export-messages`, and
   `export-page`/`map-logos` for the CRM page (deploy/page-refresh-task.md refreshes it).
+- `ui/`: `crm ui`, the owner's local web app. `server.py` (stdlib HTTP, JSON API over `tools.build_tools`)
+  and `static/` (plain ES modules and CSS, no build step, no CDN).
 
 ## Rules the code depends on
 
@@ -39,6 +41,9 @@ sync jobs. No UI. Read README.md for the design; this file is the working rules.
 - The network map: an org or person with a `category` is a node. `crm_baselines` hold counts a source
   gave as totals (one row per record, source and source_ref); reads add touches after `through`, and a
   baseline's `last_at` counts as a touch. Baselines and categories follow merges.
+- The web app binds 127.0.0.1 only and needs the token cookie and the `X-CRM-UI` header; its writes go
+  through the tool functions (never `core` directly). In `static/`, data goes into the page with
+  `textContent`/`h()` only, never `innerHTML`; keep the CSP free of `unsafe-inline`.
 - Page files (`crm export-page`) carry no phones and no emails except as a nameless person's name;
   the page's link lives in crm.toml (`[page] artifact`), never in the repo.
 

@@ -1,4 +1,4 @@
-"""Command line: the same operations as the tools, plus init, serve, sync, checks and schema inspection.
+"""Command line: the same operations as the tools, plus init, serve, ui, sync, checks and schema inspection.
 
 Every command prints JSON. Imports are dry runs unless --apply is given.
 """
@@ -174,6 +174,37 @@ def map_logos(html_path: str, out_path: str) -> dict:
     return {"path": out_path, "logos": len(rows)}
 
 
+def run_ui(config, *, port: int = 8765, caller: str | None = None, open_browser: bool = False,
+           verbose: bool = False) -> int:
+    """Serve the web app on 127.0.0.1 until interrupted. The printed link carries this run's token;
+    CRM_UI_TOKEN fixes the token instead (for a launchd agent with a bookmark)."""
+    import os
+    import webbrowser
+
+    from .ui.server import UIServer
+    caller = (caller or (config.human_callers or ["owner"])[0]).strip()
+    crm = CRM(config, pinned_caller=caller)
+    try:
+        server = UIServer(crm, caller, port=port, token=os.environ.get("CRM_UI_TOKEN") or None, verbose=verbose)
+    except (CRMError, OSError) as exc:
+        crm.close()
+        _print({"error": "cannot_start", "message": str(exc)})
+        return 1
+    _print({"url": server.url, "caller": caller, "db": str(config.db_path),
+            "note": "listening on this machine only; Ctrl-C stops it"})
+    sys.stdout.flush()
+    if open_browser:
+        webbrowser.open(server.url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        crm.close()
+    return 0
+
+
 def openclaw_describe(crm: CRM) -> dict:
     from .entities import columns_of, open_readonly, table_names
     path = crm.config.ie_db_path
@@ -277,6 +308,12 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("map-logos", help="copy the logos out of the saved relationship map page")
     s.add_argument("html")
     s.add_argument("out")
+    s = sub.add_parser("ui", help="the web app, on this machine only (127.0.0.1)")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--caller", dest="ui_caller", metavar="NAME",
+                   help="who the app acts as; defaults to the first human caller in the config")
+    s.add_argument("--open", action="store_true", help="open it in the browser")
+    s.add_argument("--verbose", action="store_true", help="log each request (paths only)")
     s = sub.add_parser("export-messages", help="on the Mac: Apple Messages rollups as JSONL for another host")
     s.add_argument("out")
     s.add_argument("--days", type=int, default=7)
@@ -291,6 +328,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "export-messages":
         _print(export_messages(config, args.out, args.days))
         return 0
+
+    if args.cmd == "ui":
+        return run_ui(config, port=args.port, caller=args.ui_caller, open_browser=args.open, verbose=args.verbose)
 
     if args.cmd == "serve":
         from .server import build_server

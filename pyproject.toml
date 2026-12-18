@@ -22,7 +22,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-openclaw_crm = ["schema.sql"]
+openclaw_crm = ["schema.sql", "ui/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
