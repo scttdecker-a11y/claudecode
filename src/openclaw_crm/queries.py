@@ -602,6 +602,12 @@ def _person_relationship_rows(conn, access: Access | None, extra_where: str = "1
                         f"AND {extra_where} ORDER BY p.full_name COLLATE NOCASE", (*zp, *params)).fetchall()
 
 
+def due_state(days: int | None, cadence: int | None) -> tuple[bool, int | None]:
+    """Whether a relationship is due (past its cadence, or never touched) and by how many days."""
+    is_due = bool(cadence) and (days is None or days > cadence)
+    return is_due, (days - cadence if is_due and days is not None else None)
+
+
 def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None, people_per_org: int = 3,
         include_upcoming_days: int = 7, access: Access | None = None) -> dict:
     """Orgs and people past their cadence, grouped by relationship type with sponsors first, plus next steps due.
@@ -623,9 +629,10 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
                 next_steps.append(base)
             elif base["next_step_due"] <= horizon:
                 upcoming.append(base)
-        if cadence and (days is None or days > cadence):
+        is_due, overdue = due_state(days, cadence)
+        if is_due:
             item = dict(base)
-            item["overdue_by_days"] = None if days is None else days - cadence
+            item["overdue_by_days"] = overdue
             item.update(extra())
             groups.setdefault(base["type"], {"orgs": [], "people": []})[kind].append(item)
 
@@ -672,6 +679,40 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
     upcoming.sort(key=lambda i: i["next_step_due"])
     return {"as_of": as_of.isoformat(), "total_due": sum(g["count"] for g in out), "groups": out,
             "next_steps_due": next_steps, "next_steps_upcoming": upcoming}
+
+
+def relationship_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = None) -> list[dict]:
+    """Every relationship, with firms and people alike, as one flat row each, for a page or a spreadsheet.
+
+    due and overdue_by_days follow the same rule as due(). No emails, phones or notes; people marked
+    do_not_contact are left out."""
+    as_of = _as_of(as_of)
+    org_last = last_touch_by_org(conn, access)
+    person_last = last_touch_by_person(conn, access)
+
+    def row(key: str, record: str, name, org, r, lt, conflict: bool) -> dict:
+        days = timeutil.days_since(lt["at_ts"], as_of) if lt else None
+        is_due, overdue = due_state(days, r["cadence_days"])
+        return {"key": key, "record": record, "name": name or "", "org": org or "", "type": r["type"],
+                "tier": r["tier"] or "", "stage": r["stage"] or "",
+                "status": "dormant" if r["stage"] == "dormant" else "active", "cadence_days": r["cadence_days"],
+                "last_touch": _touch_date(lt["at_ts"]) if lt else "", "last_channel": lt["channel"] if lt else "",
+                "days_since": days, "due": is_due, "overdue_by_days": overdue, "next_step": r["next_step"] or "",
+                "next_step_due": r["next_step_due"] or "", "conflict": conflict, "as_of": as_of.isoformat()}
+
+    out = []
+    for r in _org_relationship_rows(conn, access):
+        out.append(row(f"org-{r['org_id']}", "firm", r["name"], "", r, org_last.get(r["org_id"]),
+                       bool(org_ref(conn, r["org_id"])["conflict_flag"])))
+    for r in _person_relationship_rows(conn, access):
+        if r["do_not_contact"]:
+            continue
+        oid = primary_org_id(conn, r["person_id"])
+        org = conn.execute("SELECT name FROM crm_orgs WHERE id = ?", (oid,)).fetchone() if oid else None
+        conflict = bool(oid) and bool(org_ref(conn, oid)["conflict_flag"])
+        out.append(row(f"person-{r['person_id']}", "person", r["full_name"], org["name"] if org else "", r,
+                       person_last.get(r["person_id"]), conflict))
+    return out
 
 
 def pipeline(conn: sqlite3.Connection, *, rel_type: str | None = None, as_of=None,

@@ -78,7 +78,8 @@ Caller names starting with `sync` are reserved for the sync jobs.
 
 The CLI mirrors the tools and prints JSON: `crm search`, `crm org`, `crm person`, `crm due`,
 `crm pipeline`, `crm snapshot [--collection contacts]`, `crm can-contact`, `crm paths`,
-`crm attribution`, `crm import`, `crm sync`, `crm review`, `crm undo`, `crm check`, `crm stats`.
+`crm attribution`, `crm import`, `crm sync`, `crm review`, `crm undo`, `crm check`, `crm stats`,
+`crm export-page` (every relationship as flat rows, with the code that made them, for a dashboard page).
 
 ## Callers and data zones
 

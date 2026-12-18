@@ -110,6 +110,25 @@ def export_messages(config, out_path: str, days: int = 7) -> dict:
     return {"path": str(path), "records": len(kept), "since": since}
 
 
+def export_page(crm: CRM, out_path: str, as_of: str | None = None) -> dict:
+    """Write every relationship as flat rows, {rows, meta}, for the CRM page (a Data artifact) or a sheet.
+
+    meta carries the code that made the rows, read from the installed module, so a reader can check it.
+    """
+    import inspect
+    from pathlib import Path
+    rows = queries.relationship_rows(crm.conn, as_of=as_of)
+    meta = [{"label": "Made by", "value": "crm export-page"},
+            {"label": "As of", "value": rows[0]["as_of"] if rows else (as_of or "")},
+            {"label": "Due rule", "value": "days since the last touch over cadence_days, or never touched"}]
+    for fn in (queries.relationship_rows, queries.due_state):
+        meta.append({"label": f"queries.{fn.__name__}", "value": inspect.getsource(fn),
+                     "type": "code", "lang": "python"})
+    path = Path(out_path).expanduser()
+    path.write_text(json.dumps({"rows": rows, "meta": meta}, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"path": str(path), "rows": len(rows), "due": sum(1 for r in rows if r["due"])}
+
+
 def openclaw_describe(crm: CRM) -> dict:
     from .entities import columns_of, open_readonly, table_names
     path = crm.config.ie_db_path
@@ -207,6 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--expect-dashboard-orgs", type=int)
     s.add_argument("--expect-contacts", type=int, help="number of relationship-log documents imported")
     sub.add_parser("openclaw-describe", help="print ie.db's relevant table schemas")
+    s = sub.add_parser("export-page", help="every relationship as flat rows (JSON) for the CRM page")
+    s.add_argument("out")
+    s.add_argument("--as-of")
     s = sub.add_parser("export-messages", help="on the Mac: Apple Messages rollups as JSONL for another host")
     s.add_argument("out")
     s.add_argument("--days", type=int, default=7)
@@ -307,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "check":
             _print(acceptance_checks(crm, expect_dashboard_orgs=args.expect_dashboard_orgs,
                                      expect_contacts=args.expect_contacts))
+        elif args.cmd == "export-page":
+            _print(export_page(crm, args.out, args.as_of))
         elif args.cmd == "openclaw-describe":
             _print(openclaw_describe(crm))
     except CRMError as exc:

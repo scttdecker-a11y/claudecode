@@ -1,6 +1,7 @@
 """Person-level relationships, stage history, opportunities, conflicts, org links and the relationship-log import.
 All names, firms and addresses are fictional."""
 
+import json
 import pytest
 
 from openclaw_crm import core, importers, queries
@@ -216,3 +217,28 @@ def test_merging_orgs_carries_conflicts_links_and_opportunities(crm):
     assert len(view["opportunities"]) == 1
     assert crm.conn.execute("SELECT COUNT(*) FROM crm_org_links WHERE to_org_id = ? AND kind = 'owns'",
                             (keep,)).fetchone()[0] == 1
+
+
+def test_page_rows_agree_with_the_due_list(crm, tmp_path):
+    importers.run_import(crm, "dashboard_contacts", CONTACTS, caller="owner", dry_run=False)
+    oid = org(crm, "Kestrel Partners", "kestrel.example")
+    with crm.write("owner", "test") as tx:
+        core.set_relationship(tx, oid, type="sponsor", next_step="Q1 plan", next_step_due="2026-12-20")
+    rows = queries.relationship_rows(crm.conn, as_of="2026-12-18")
+    by_name = {r["name"]: r for r in rows}
+    assert set(by_name) == {"Kestrel Partners", "Rowan Hale", "Jo Park", "Sam Ito"}
+    assert by_name["Kestrel Partners"]["record"] == "firm" and by_name["Rowan Hale"]["org"] == "Harbor Health"
+    assert (by_name["Jo Park"]["days_since"], by_name["Jo Park"]["due"], by_name["Jo Park"]["overdue_by_days"]) == \
+        (107, False, None)
+    assert by_name["Kestrel Partners"]["due"] and by_name["Kestrel Partners"]["overdue_by_days"] is None
+    assert by_name["Sam Ito"]["status"] == "dormant"
+    due = queries.due(crm.conn, as_of="2026-12-18")
+    assert sum(r["due"] for r in rows) == due["total_due"]
+    assert not any("@" in str(v) for r in rows for v in r.values()), "no email addresses on the page"
+
+    from openclaw_crm.cli import export_page
+    out = export_page(crm, str(tmp_path / "page.json"), as_of="2026-12-18")
+    assert out["rows"] == 4 and out["due"] == due["total_due"]
+    doc = json.loads((tmp_path / "page.json").read_text())
+    code = {m["label"]: m["value"] for m in doc["meta"] if m.get("type") == "code"}
+    assert "def relationship_rows" in code["queries.relationship_rows"] and "def due_state" in code["queries.due_state"]
