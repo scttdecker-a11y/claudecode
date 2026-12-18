@@ -1,0 +1,62 @@
+"""The CRM object: one database connection, the configuration and the OpenClaw entity index."""
+
+from __future__ import annotations
+
+import threading
+from contextlib import contextmanager
+from typing import Iterator
+
+from . import db, timeutil
+from .config import Config
+from .entities import EntityIndex
+
+
+class CRM:
+    def __init__(self, config: Config | None = None, *, db_path=None):
+        self.config = config or Config.load()
+        if db_path is not None:
+            self.config.db_path = db_path
+        timeutil.set_zone(self.config.tz)
+        self.conn = db.connect(self.config.db_path)
+        self.entities = EntityIndex(self.config.ie_db_path, self.config.openclaw_columns)
+        self.lock = threading.RLock()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    @contextmanager
+    def write(self, caller: str, tool: str, *, dry_run: bool = False) -> Iterator[db.Tx]:
+        """A transaction whose changes are logged under one batch; rolled back on error or dry run."""
+        with self.lock:
+            tx = db.Tx(self.conn, caller, tool, is_human=self.config.is_human(caller), dry_run=dry_run, crm=self)
+            tx.begin()
+            try:
+                yield tx
+            except BaseException:
+                tx.rollback()
+                raise
+            else:
+                tx.commit()
+
+    @contextmanager
+    def read(self) -> Iterator:
+        with self.lock:
+            yield self.conn
+
+    def undo(self, batch_id: str, caller: str, *, force: bool = False) -> dict:
+        with self.lock:
+            return db.undo_batch(self.conn, batch_id, caller, is_human=self.config.is_human(caller), force=force)
+
+    def stats(self) -> dict:
+        tables = ["crm_orgs", "crm_org_domains", "crm_people", "crm_person_emails", "crm_person_phones",
+                  "crm_affiliations", "crm_relationships", "crm_org_links", "crm_touches", "crm_sources",
+                  "crm_merges", "crm_review_queue", "crm_changes"]
+        with self.lock:
+            out = {t: self.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+            out["orgs_active"] = self.conn.execute(
+                "SELECT COUNT(*) FROM crm_orgs WHERE merged_into_id IS NULL").fetchone()[0]
+            out["people_active"] = self.conn.execute(
+                "SELECT COUNT(*) FROM crm_people WHERE merged_into_id IS NULL").fetchone()[0]
+            out["review_open"] = self.conn.execute(
+                "SELECT COUNT(*) FROM crm_review_queue WHERE status = 'open'").fetchone()[0]
+        return out

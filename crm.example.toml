@@ -1,0 +1,34 @@
+# Copy to crm.toml (git-ignored) and fill in. Environment variables override these.
+
+[crm]
+db_path = "~/openclaw/data/crm.db"          # next to ie.db, backed up with it
+ie_db_path = "~/openclaw/data/ie.db"        # read-only: entity links and the backfill
+tz = "America/Los_Angeles"
+
+owner_emails = ["you@yourfirm.example"]     # your own addresses: direction, never a person
+internal_domains = ["yourfirm.example"]     # never an org to track
+excluded_accounts = []                      # mailboxes whose mail is ignored
+human_callers = ["yourname"]                # callers treated as you (may edit do_not_contact people)
+
+mail_max_participants = 12                  # bigger messages count only the sender
+calendar_max_attendees = 25
+meeting_dedupe_minutes = 30
+quickbooks_skip_customers = ["Sample Customer"]
+
+messages_chat_db = "~/Library/Messages/chat.db"
+addressbook_dir = "~/Library/Application Support/AddressBook"
+
+[crm.cadence_days]                          # defaults when a relationship is created
+sponsor = 14
+client = 60
+relationship = 90
+
+[crm.providers]                             # record sources: "module:function(cursor, config)"
+# mail = "openclaw.ingest.gmail:records_for_crm"
+# calendar = "openclaw.ingest.calendar:records_for_crm"
+# fireflies = "openclaw.ingest.fireflies:records_for_crm"
+# quickbooks = "openclaw.ingest.quickbooks:records_for_crm"
+
+# Column overrides for ie.db, if `crm openclaw-describe` shows other names.
+# [crm.openclaw_columns.engagement_observations]
+# observed_at = "seen_at"

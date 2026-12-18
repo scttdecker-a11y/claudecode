@@ -1,0 +1,997 @@
+"""Writes: orgs, people, affiliations, relationships, touches, merges and the review queue.
+
+Every function takes a ``Tx`` so its changes land in the change log under one batch.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from typing import Iterable
+
+from . import identity as ident
+from . import timeutil
+from .db import Conflict, Invalid, NotFound, PermissionDenied, Tx, row_to_dict
+
+ORG_KINDS = ("pe_firm", "company", "search_firm", "bank_consultant", "expert_network", "other")
+REL_TYPES = ("sponsor", "client", "portfolio", "prospect", "relationship", "vendor", "channel")
+REL_TYPE_ORDER = ("sponsor", "client", "portfolio", "relationship", "prospect", "channel", "vendor")
+TIERS = ("A", "B", "C", "Pass")
+STAGES = ("target", "contacted", "meeting", "proposal", "engaged", "dormant")
+CHANNELS = ("email", "meeting", "call", "text", "invoice", "other")
+DIRECTIONS = ("in", "out", "both")
+
+_UNSET = object()
+
+
+def _c(x) -> sqlite3.Connection:
+    return x.conn if isinstance(x, Tx) else x
+
+
+def _uniq(values: Iterable) -> list:
+    out = []
+    for v in values:
+        if v is not None and v != "" and v not in out:
+            out.append(v)
+    return out
+
+
+def _check(value, allowed: tuple, what: str):
+    if value is not None and value not in allowed:
+        raise Invalid(f"{what} must be one of {list(allowed)}, not {value!r}")
+    return value
+
+
+def _norm_tier(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() == "pass":
+        return "Pass"
+    return text.upper()
+
+
+def _cfg(tx: Tx):
+    return tx.crm.config
+
+
+# --- canonical ids and lookups -----------------------------------------------------------
+
+def canonical(x, table: str, rid) -> int:
+    conn = _c(x)
+    try:
+        rid = int(rid)
+    except (TypeError, ValueError):
+        raise Invalid(f"{table} id must be a number, not {rid!r}")
+    for _ in range(50):
+        row = conn.execute(f"SELECT id, merged_into_id FROM {table} WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            raise NotFound(f"{'person' if table == 'crm_people' else 'org'} {rid} not found")
+        if row["merged_into_id"] is None:
+            return row["id"]
+        rid = row["merged_into_id"]
+    raise Conflict(f"merge chain too long at {table} {rid}")
+
+
+def canonical_person(x, pid) -> int:
+    return canonical(x, "crm_people", pid)
+
+
+def canonical_org(x, oid) -> int:
+    return canonical(x, "crm_orgs", oid)
+
+
+def find_person_by_email(x, email: str | None) -> int | None:
+    email = ident.normalize_email(email)
+    if not email:
+        return None
+    row = _c(x).execute("SELECT person_id FROM crm_person_emails WHERE email = ?", (email,)).fetchone()
+    return canonical_person(x, row["person_id"]) if row else None
+
+
+def find_person_by_phone(x, phone: str | None) -> int | None:
+    phone = ident.normalize_phone(phone)
+    if not phone:
+        return None
+    row = _c(x).execute("SELECT person_id FROM crm_person_phones WHERE phone = ?", (phone,)).fetchone()
+    return canonical_person(x, row["person_id"]) if row else None
+
+
+def find_org_by_domain(x, domain: str | None) -> int | None:
+    domain = ident.normalize_domain(domain)
+    if not domain:
+        return None
+    row = _c(x).execute("SELECT org_id FROM crm_org_domains WHERE domain = ?", (domain,)).fetchone()
+    return canonical_org(x, row["org_id"]) if row else None
+
+
+def find_orgs_by_name(x, name: str | None) -> list[int]:
+    key = ident.org_name_key(name)
+    if not key:
+        return []
+    import json
+    out = []
+    for row in _c(x).execute("SELECT id, name, aliases FROM crm_orgs WHERE merged_into_id IS NULL"):
+        names = [row["name"]]
+        try:
+            names += json.loads(row["aliases"] or "[]")
+        except ValueError:
+            pass
+        if any(ident.org_name_key(n) == key for n in names):
+            out.append(row["id"])
+    return out
+
+
+def find_org(x, *, org_id=None, name: str | None = None, domain: str | None = None) -> int | None:
+    if org_id is not None:
+        return canonical_org(x, org_id)
+    if domain:
+        oid = find_org_by_domain(x, domain)
+        if oid:
+            return oid
+    if name:
+        ids = find_orgs_by_name(x, name)
+        if len(ids) == 1:
+            return ids[0]
+        if len(ids) > 1:
+            raise Conflict(f"{len(ids)} orgs are named {name!r} (ids {ids}); pass org_id")
+    return None
+
+
+def org_domains(x, oid: int) -> list[str]:
+    return [r["domain"] for r in _c(x).execute(
+        "SELECT domain FROM crm_org_domains WHERE org_id = ? ORDER BY id", (oid,))]
+
+
+def person_org_for_email(x, email: str | None) -> int | None:
+    domain = ident.email_domain(email)
+    return find_org_by_domain(x, domain) if domain else None
+
+
+def primary_org(x, pid: int) -> int | None:
+    row = _c(x).execute(
+        "SELECT org_id FROM crm_affiliations WHERE person_id = ? AND end_date IS NULL "
+        "ORDER BY is_primary DESC, id LIMIT 1", (pid,)).fetchone()
+    return canonical_org(x, row["org_id"]) if row else None
+
+
+def _skip_domain(tx: Tx, domain: str | None) -> bool:
+    cfg = _cfg(tx)
+    return (not domain or ident.is_webmail(domain, cfg.extra_webmail_domains)
+            or domain in cfg.internal_domains)
+
+
+# --- orgs ------------------------------------------------------------------------------------
+
+def ensure_org_for_domain(tx: Tx, domain: str | None, *, source: str, source_ref: str = "") -> int | None:
+    """The org that owns a domain, created as kind 'other' when the domain is new.
+
+    Webmail and the owner's internal domains never create an org.
+    """
+    domain = ident.normalize_domain(domain)
+    if _skip_domain(tx, domain):
+        return None
+    existing = find_org_by_domain(tx, domain)
+    if existing:
+        return existing
+    ents = tx.crm.entities
+    info = ents.engagement_info(domain) or {}
+    entity_id = info.get("entity_id") or ents.match(domains=[domain])
+    if entity_id:
+        row = tx.one("SELECT id FROM crm_orgs WHERE entity_id = ? AND merged_into_id IS NULL", (entity_id,))
+        if row:
+            _add_domain(tx, row["id"], domain)
+            return row["id"]
+    kind = ident.map_org_kind(ents.entity_kind(entity_id)) if entity_id else None
+    oid = tx.insert("crm_orgs", {
+        "name": info.get("name") or ents.entity_name(entity_id) or ident.org_name_from_domain(domain),
+        "kind": kind or "other",
+        "suggested_kind": info.get("suggested_type"),
+        "entity_id": entity_id,
+    })
+    _add_domain(tx, oid, domain)
+    tx.add_source("org", oid, source, source_ref)
+    return oid
+
+
+def _add_domain(tx: Tx, oid: int, domain: str) -> None:
+    tx.insert("crm_org_domains", {"domain": domain, "org_id": oid})
+    # Touches recorded before the domain had an org pick it up now.
+    for row in tx.all("SELECT id FROM crm_touches WHERE org_id IS NULL AND via LIKE ?", (f"%@{domain}",)):
+        tx.update("crm_touches", row["id"], {"org_id": oid})
+
+
+def _looks_like_placeholder(org: dict, domains: list[str]) -> bool:
+    name = (org.get("name") or "").strip().lower()
+    return name in domains or (" " not in name and "." in name)
+
+
+def upsert_org(tx: Tx, *, org_id=None, name: str | None = None, kind: str | None = None,
+               domains: list[str] | None = None, website: str | None = None, entity_id=None,
+               segment: str | None = None, hq: str | None = None, aliases: list[str] | None = None,
+               tags: list[str] | None = None, notes: str | None = None, conflict_flag: bool | None = None,
+               conflict_note: str | None = None, billing_emails: list[str] | None = None,
+               suggested_kind: str | None = None, clear: Iterable[str] = (), create: bool = True,
+               source: str = "manual", source_ref: str = "") -> dict:
+    """Create or update an org. Matches an existing org by id, then domain, then name."""
+    _check(kind, ORG_KINDS, "kind")
+    clear = set(clear or ())
+    doms = _uniq(ident.normalize_domain(d) for d in (domains or []))
+    if website and ident.normalize_domain(website):
+        doms = _uniq([*doms, ident.normalize_domain(website)])
+    doms = [d for d in doms if not _skip_domain(tx, d)]
+
+    oid, matched_by = None, None
+    if org_id is not None:
+        oid, matched_by = canonical_org(tx, org_id), "id"
+    else:
+        for d in doms:
+            oid = find_org_by_domain(tx, d)
+            if oid:
+                matched_by = "domain"
+                break
+        if not oid and name:
+            ids = find_orgs_by_name(tx, name)
+            if len(ids) > 1:
+                raise Conflict(f"{len(ids)} orgs match the name {name!r} (ids {ids}); pass org_id")
+            if ids:
+                oid, matched_by = ids[0], "name"
+        if not oid and entity_id is not None:
+            row = tx.one("SELECT id FROM crm_orgs WHERE entity_id = ? AND merged_into_id IS NULL", (entity_id,))
+            if row:
+                oid, matched_by = row["id"], "entity"
+
+    created = False
+    if not oid:
+        if not create:
+            raise NotFound(f"no org matches {name or doms}")
+        if not name and not doms:
+            raise Invalid("an org needs a name or a domain")
+        oid = tx.insert("crm_orgs", {"name": (name or doms[0]).strip(), "kind": kind or "other"})
+        created = True
+
+    org = tx.get("crm_orgs", oid)
+    updates: dict = {}
+    if name and name.strip() != org["name"]:
+        if created or matched_by == "id" or _looks_like_placeholder(org, doms + org_domains(tx, oid)):
+            updates["name"] = name.strip()
+            if not _looks_like_placeholder(org, doms + org_domains(tx, oid)) and not created:
+                updates["aliases"] = _uniq([*org["aliases"], org["name"]])
+        elif ident.org_name_key(name) != ident.org_name_key(org["name"]):
+            updates["aliases"] = _uniq([*org["aliases"], name.strip()])
+    if kind and kind != org["kind"]:
+        updates["kind"] = kind
+    for key, value in (("website", website), ("segment", segment), ("hq", hq), ("notes", notes),
+                       ("suggested_kind", suggested_kind)):
+        if value is not None and value != org[key]:
+            updates[key] = value
+    if entity_id is not None:
+        updates["entity_id"] = int(entity_id)
+    if aliases:
+        updates["aliases"] = _uniq([*(updates.get("aliases") or org["aliases"]), *aliases])
+    if tags:
+        updates["tags"] = _uniq([*org["tags"], *tags])
+    if billing_emails:
+        updates["billing_emails"] = _uniq([*org["billing_emails"],
+                                           *(ident.normalize_email(e) for e in billing_emails)])
+    if conflict_note is not None:
+        updates["conflict_note"] = conflict_note
+        if conflict_flag is None:
+            conflict_flag = True
+    if conflict_flag is not None:
+        updates["conflict_flag"] = int(bool(conflict_flag))
+    for field in clear:
+        if field in ("aliases", "tags", "billing_emails"):
+            updates[field] = []
+        elif field in ("website", "segment", "hq", "notes", "conflict_note", "entity_id", "suggested_kind"):
+            updates[field] = None
+        elif field == "conflict_flag":
+            updates[field] = 0
+        else:
+            raise Invalid(f"cannot clear {field!r} on an org")
+    if updates:
+        tx.update("crm_orgs", oid, updates)
+
+    domain_conflicts = []
+    for d in doms:
+        owner = find_org_by_domain(tx, d)
+        if owner is None:
+            _add_domain(tx, oid, d)
+        elif owner != oid:
+            other = tx.get("crm_orgs", owner)
+            domain_conflicts.append({"domain": d, "org_id": owner, "org_name": other["name"]})
+
+    org = tx.get("crm_orgs", oid)
+    if org["entity_id"] is None and "entity_id" not in clear:
+        match = tx.crm.entities.match(org["name"], org_domains(tx, oid))
+        if match is not None:
+            tx.update("crm_orgs", oid, {"entity_id": match})
+    tx.add_source("org", oid, source, source_ref)
+    return {"org_id": oid, "created": created, "matched_by": matched_by, "domain_conflicts": domain_conflicts}
+
+
+# --- people ------------------------------------------------------------------------------------
+
+def _guard_dnc(tx: Tx, person: dict, strict: bool) -> bool:
+    """True when the caller may change this person. Automated callers may not change do_not_contact people."""
+    if not person["do_not_contact"] or tx.is_human:
+        return True
+    if strict:
+        raise PermissionDenied(
+            f"person {person['id']} is marked do_not_contact; only a human caller can change it")
+    return False
+
+
+def _set_name(tx: Tx, person: dict, name: str | None, source: str) -> bool:
+    name = ident.clean_display_name(name)
+    if not name:
+        return False
+    quality = ident.name_quality(name, source)
+    current = person.get("full_name")
+    if current == name:
+        return False
+    if quality > person["name_quality"] or (source == "manual" and tx.is_human) or not current:
+        tx.update("crm_people", person["id"], {"full_name": name, "name_quality": quality, "name_source": source})
+        person.update(full_name=name, name_quality=quality, name_source=source)
+        return True
+    return False
+
+
+def add_email(tx: Tx, pid: int, email: str, *, source: str, source_ref: str = "") -> str:
+    email = ident.normalize_email(email)
+    if not email:
+        return "invalid"
+    owner = find_person_by_email(tx, email)
+    if owner == pid:
+        return "exists"
+    if owner is not None:
+        return "conflict"
+    domain = ident.split_email(email)[1]
+    kind = "personal" if ident.is_webmail(domain, _cfg(tx).extra_webmail_domains) else "work"
+    row_id = tx.insert("crm_person_emails", {"email": email, "person_id": pid, "kind": kind})
+    tx.add_source("person", pid, source, source_ref, field=f"email:{email}")
+    return "added" if row_id else "exists"
+
+
+def add_phone(tx: Tx, pid: int, phone: str, *, source: str, source_ref: str = "", kind: str = "mobile") -> str:
+    phone = ident.normalize_phone(phone)
+    if not phone:
+        return "invalid"
+    owner = find_person_by_phone(tx, phone)
+    if owner == pid:
+        return "exists"
+    if owner is not None:
+        queue_review(tx, "person", owner, pid, "phone_shared", {"phone": phone})
+        return "conflict"
+    tx.insert("crm_person_phones", {"phone": phone, "person_id": pid, "kind": kind or "mobile"})
+    tx.add_source("person", pid, source, source_ref, field=f"phone:{phone}")
+    return "added"
+
+
+def ensure_affiliation(tx: Tx, pid: int, oid: int, *, role: str | None = None, is_primary: bool | None = None,
+                       start_date: str | None = None, end_date: str | None = None,
+                       source: str, source_ref: str = "") -> int:
+    pid, oid = canonical_person(tx, pid), canonical_org(tx, oid)
+    role = (role or "").strip()
+    rows = [row_to_dict(r) for r in tx.all(
+        "SELECT * FROM crm_affiliations WHERE person_id = ? AND org_id = ? ORDER BY id", (pid, oid))]
+    target = next((r for r in rows if r["role"] == role), None)
+    if target is None and role:
+        target = next((r for r in rows if r["role"] == "" and r["end_date"] is None), None)
+    if target is None and not role:
+        target = next((r for r in rows if r["end_date"] is None), None) or (rows[-1] if rows else None)
+    has_primary = tx.one(
+        "SELECT id FROM crm_affiliations WHERE person_id = ? AND is_primary = 1 AND end_date IS NULL", (pid,))
+    if target:
+        aid = target["id"]
+        updates = {}
+        if role and target["role"] != role:
+            updates["role"] = role
+        if is_primary is not None:
+            updates["is_primary"] = int(is_primary)
+        if start_date is not None:
+            updates["start_date"] = start_date
+        if end_date is not None:
+            updates["end_date"] = end_date or None
+        if updates:
+            tx.update("crm_affiliations", aid, updates)
+    else:
+        aid = tx.insert("crm_affiliations", {
+            "person_id": pid, "org_id": oid, "role": role,
+            "is_primary": int(is_primary if is_primary is not None else (has_primary is None and not end_date)),
+            "start_date": start_date, "end_date": end_date,
+        })
+    if is_primary:
+        for r in tx.all("SELECT id FROM crm_affiliations WHERE person_id = ? AND is_primary = 1 AND id != ?",
+                        (pid, aid)):
+            tx.update("crm_affiliations", r["id"], {"is_primary": 0})
+    tx.add_source("affiliation", aid, source, source_ref)
+    return aid
+
+
+def _people_at(tx: Tx, domains: list[str], org_ids: list[int]) -> dict[int, str | None]:
+    """People with an email at one of the domains, or an active affiliation to one of the orgs."""
+    found: dict[int, str | None] = {}
+    for d in domains:
+        for r in tx.all("SELECT DISTINCT person_id FROM crm_person_emails WHERE email LIKE ?", (f"%@{d}",)):
+            found[canonical_person(tx, r["person_id"])] = None
+        oid = find_org_by_domain(tx, d)
+        if oid:
+            org_ids = [*org_ids, oid]
+    for oid in _uniq(org_ids):
+        for r in tx.all("SELECT person_id FROM crm_affiliations WHERE org_id = ? AND end_date IS NULL", (oid,)):
+            found[canonical_person(tx, r["person_id"])] = None
+    for pid in found:
+        row = tx.one("SELECT full_name FROM crm_people WHERE id = ?", (pid,))
+        found[pid] = row["full_name"] if row else None
+    return found
+
+
+def resolve_person(tx: Tx, *, emails: Iterable[str] = (), name: str | None = None, name_source: str = "mail",
+                   phones: Iterable[str] = (), org_id=None, title: str | None = None, role: str | None = None,
+                   create: bool = True, strict_dnc: bool = False, source: str, source_ref: str = "") -> dict:
+    """Find or create the person behind some emails and a name, applying the identity rules.
+
+    Returns person_id (None when not found and create is False), whether it was created, how it
+    was matched, merges made, review items queued, and whether do_not_contact blocked changes.
+    """
+    cfg = _cfg(tx)
+    result = {"person_id": None, "created": False, "matched_by": None, "merged": [], "review": [],
+              "dnc_blocked": False, "ignored_addresses": []}
+    clean_emails = []
+    for raw in emails or ():
+        e = ident.normalize_email(raw)
+        if not e or e in cfg.owner_emails:
+            continue
+        kind = ident.classify_address(e, name, extra_role_localparts=cfg.extra_role_localparts)
+        if kind != "person":
+            result["ignored_addresses"].append({"email": e, "kind": kind})
+            continue
+        clean_emails.append(e)
+    clean_emails = _uniq(clean_emails)
+    name = ident.clean_display_name(name)
+    if not name and clean_emails:
+        guess = ident.name_from_local_part(clean_emails[0])
+        if guess:
+            name, name_source = guess, "local_part"
+    org_hint = canonical_org(tx, org_id) if org_id is not None else None
+    work_domains = _uniq(ident.split_email(e)[1] for e in clean_emails
+                         if not ident.is_webmail(ident.split_email(e)[1], cfg.extra_webmail_domains))
+
+    pid = None
+    # Rule 1: exact email match. Several matches mean one person: merge them.
+    found = _uniq(find_person_by_email(tx, e) for e in clean_emails)
+    if found:
+        found.sort()
+        pid = found[0]
+        result["matched_by"] = "email"
+        for other in found[1:]:
+            pa, pb = tx.get("crm_people", pid), tx.get("crm_people", other)
+            if (pa["do_not_contact"] or pb["do_not_contact"]) and not tx.is_human:
+                rid = queue_review(tx, "person", pid, other, "exact_email_dnc", {"emails": clean_emails})
+                if rid:
+                    result["review"].append(rid)
+                continue
+            merge_people(tx, pid, other, reason="exact_email", by="rule:exact_email")
+            result["merged"].append(other)
+
+    # Rule 2: same domain and same normalized name.
+    if pid is None and name and ident.name_parts(name) and (work_domains or org_hint):
+        cands = _people_at(tx, work_domains, [org_hint] if org_hint else [])
+        matches = {p: ident.names_match(name, n) for p, n in cands.items()}
+        matches = {p: m for p, m in matches.items() if m}
+        exact = [p for p, m in matches.items() if m == "exact"]
+        if len(matches) == 1:
+            pid = next(iter(matches))
+            result["matched_by"] = "domain_name" if matches[pid] == "exact" else "domain_initial"
+        elif len(exact) == 1:
+            pid = exact[0]
+            result["matched_by"] = "domain_name"
+        elif len(matches) > 1:
+            result["ambiguous"] = sorted(matches)
+
+    if pid is None:
+        if not create:
+            return result
+        if not clean_emails and not name:
+            if result["ignored_addresses"]:
+                return result
+            raise Invalid("a person needs an email or a name")
+        pid = tx.insert("crm_people", {
+            "full_name": name, "name_quality": ident.name_quality(name, name_source) if name else 0,
+            "name_source": name_source if name else None,
+        })
+        result["created"] = True
+        # Rule 4: the same full name elsewhere is a review item, never a merge.
+        others = {p: "ambiguous_name_at_domain" for p in result.pop("ambiguous", [])}
+        parts = ident.name_parts(name) if name and name_source != "local_part" else None
+        if parts and len(parts[0]) > 1:
+            for r in tx.all("SELECT id, full_name FROM crm_people WHERE merged_into_id IS NULL AND id != ? "
+                            "AND full_name LIKE ?", (pid, f"%{parts[1][:20]}%")):
+                if ident.names_match(name, r["full_name"]) == "exact":
+                    others.setdefault(r["id"], "same_name_different_domain")
+        for other, why in sorted(others.items()):
+            rid = queue_review(tx, "person", other, pid, why, {"name": name, "emails": clean_emails})
+            if rid:
+                result["review"].append(rid)
+    result.pop("ambiguous", None)
+    result["person_id"] = pid
+
+    person = tx.get("crm_people", pid)
+    if not _guard_dnc(tx, person, strict_dnc):
+        result["dnc_blocked"] = True
+        tx.add_source("person", pid, source, source_ref)
+        return result
+    for e in clean_emails:
+        status = add_email(tx, pid, e, source=source, source_ref=source_ref)
+        if status == "conflict":
+            other = find_person_by_email(tx, e)
+            rid = queue_review(tx, "person", other, pid, "email_owned_by_other", {"email": e})
+            if rid:
+                result["review"].append(rid)
+    if name and not result["created"]:
+        _set_name(tx, person, name, name_source)
+    if title and (tx.is_human or not person["title"]):
+        tx.update("crm_people", pid, {"title": title})
+    for ph in phones or ():
+        add_phone(tx, pid, ph, source=source, source_ref=source_ref)
+    for d in work_domains:
+        oid = ensure_org_for_domain(tx, d, source=source, source_ref=source_ref)
+        if oid and oid != org_hint:
+            ensure_affiliation(tx, pid, oid, source=source, source_ref=source_ref)
+    if org_hint:
+        ensure_affiliation(tx, pid, org_hint, role=role, source=source, source_ref=source_ref)
+    tx.add_source("person", pid, source, source_ref)
+    return result
+
+
+def upsert_person(tx: Tx, *, person_id=None, full_name: str | None = None, emails: list[str] | None = None,
+                  phones: list[str] | None = None, title: str | None = None, linkedin: str | None = None,
+                  notes: str | None = None, tags: list[str] | None = None, do_not_contact: bool | None = None,
+                  org_id=None, org_domain: str | None = None, org_name: str | None = None,
+                  role: str | None = None, is_primary: bool | None = None, start_date: str | None = None,
+                  end_date: str | None = None, clear: Iterable[str] = (), name_source: str | None = None,
+                  source: str | None = None, source_ref: str = "") -> dict:
+    """Create or update a person and, optionally, an affiliation. Runs the identity rules first."""
+    source = source or ("manual" if tx.is_human else "agent")
+    name_source = name_source or ("manual" if tx.is_human else "agent")
+    clear = set(clear or ())
+    oid = None
+    if org_id is not None or org_domain or org_name:
+        oid = find_org(tx, org_id=org_id, domain=org_domain, name=org_name)
+        if oid is None and org_domain:
+            oid = ensure_org_for_domain(tx, org_domain, source=source, source_ref=source_ref)
+        if oid is None and org_name:
+            oid = upsert_org(tx, name=org_name, source=source, source_ref=source_ref)["org_id"]
+        if oid is None:
+            raise NotFound(f"no org matches {org_id or org_domain or org_name}")
+
+    for e in emails or ():
+        e2 = ident.normalize_email(e)
+        if not e2:
+            raise Invalid(f"{e!r} is not an email address")
+        kind = ident.classify_address(e2, full_name, extra_role_localparts=_cfg(tx).extra_role_localparts)
+        if kind == "ap":
+            raise Invalid(f"{e2} is an accounts-payable mailbox: add it to the org's billing_emails instead")
+        if kind in ("role", "bot"):
+            raise Invalid(f"{e2} looks like a {kind} mailbox, not a person")
+
+    if person_id is not None:
+        pid = canonical_person(tx, person_id)
+        res = {"person_id": pid, "created": False, "matched_by": "id", "merged": [], "review": [],
+               "dnc_blocked": False}
+        person = tx.get("crm_people", pid)
+        _guard_dnc(tx, person, strict=True)
+        for e in emails or ():
+            if add_email(tx, pid, e, source=source, source_ref=source_ref) == "conflict":
+                raise Conflict(f"{e} belongs to person {find_person_by_email(tx, e)}; merge the two with "
+                               f"crm_review_queue action 'merge' if they are the same person")
+        if full_name:
+            _set_name(tx, person, full_name, name_source)
+        for ph in phones or ():
+            add_phone(tx, pid, ph, source=source, source_ref=source_ref)
+    else:
+        res = resolve_person(tx, emails=emails or (), name=full_name, name_source=name_source,
+                             phones=phones or (), org_id=oid, role=role, strict_dnc=True,
+                             source=source, source_ref=source_ref)
+        pid = res["person_id"]
+        if pid is None:
+            raise Invalid(f"no person created: {res['ignored_addresses']}")
+        person = tx.get("crm_people", pid)
+        if full_name and not res["created"]:
+            _set_name(tx, person, full_name, name_source)
+
+    person = tx.get("crm_people", pid)
+    updates = {}
+    if title is not None:
+        updates["title"] = title
+    if linkedin is not None:
+        updates["linkedin"] = linkedin
+    if notes is not None:
+        updates["notes"] = notes
+    if tags:
+        updates["tags"] = _uniq([*person["tags"], *tags])
+    if do_not_contact is not None:
+        if not tx.is_human and person["do_not_contact"] and not do_not_contact:
+            raise PermissionDenied("only a human caller can lift do_not_contact")
+        updates["do_not_contact"] = int(bool(do_not_contact))
+    for field in clear:
+        if field == "tags":
+            updates["tags"] = []
+        elif field in ("title", "linkedin", "notes"):
+            updates[field] = None
+        else:
+            raise Invalid(f"cannot clear {field!r} on a person")
+    if updates:
+        _guard_dnc(tx, person, strict=True)
+        tx.update("crm_people", pid, updates)
+    if oid is not None and (role is not None or is_primary is not None or start_date or end_date
+                            or person_id is not None):
+        ensure_affiliation(tx, pid, oid, role=role, is_primary=is_primary, start_date=start_date,
+                           end_date=end_date, source=source, source_ref=source_ref)
+    tx.add_source("person", pid, source, source_ref)
+    return res
+
+
+# --- relationships ---------------------------------------------------------------------------
+
+def default_cadence(tx: Tx, rel_type: str, tier: str | None) -> int | None:
+    cfg = _cfg(tx)
+    if rel_type == "prospect":
+        return cfg.prospect_ab_cadence_days if tier in ("A", "B") else None
+    return cfg.cadence_days.get(rel_type)
+
+
+def set_relationship(tx: Tx, org_id, *, type: str | None = None, tier: str | None = None,
+                     stage: str | None = None, cadence_days: int | None = None, next_step: str | None = None,
+                     next_step_due: str | None = None, owner_org_id=None, conflict_flag: bool | None = None,
+                     conflict_note: str | None = None, qb_customer_ids: list[str] | None = None,
+                     notes: str | None = None, clear: Iterable[str] = (), source: str = "manual",
+                     source_ref: str = "") -> dict:
+    """Create or update the owner's relationship to an org. Creating one needs a type."""
+    oid = canonical_org(tx, org_id)
+    tier = _norm_tier(tier)
+    _check(type, REL_TYPES, "type")
+    _check(tier, TIERS, "tier")
+    _check(stage, STAGES, "stage")
+    clear = set(clear or ())
+    if cadence_days is not None:
+        cadence_days = int(cadence_days)
+        if cadence_days <= 0:
+            raise Invalid("cadence_days must be positive; use clear=['cadence_days'] for none")
+    if next_step_due is not None:
+        next_step_due = timeutil.parse_date(next_step_due).isoformat()
+    owner = None
+    if owner_org_id is not None:
+        owner = canonical_org(tx, owner_org_id)
+        if owner == oid:
+            raise Invalid("an org cannot own itself")
+
+    if conflict_flag is not None or conflict_note is not None:
+        upsert_org(tx, org_id=oid, conflict_flag=conflict_flag, conflict_note=conflict_note,
+                   source=source, source_ref=source_ref)
+
+    rel = row_to_dict(tx.one("SELECT * FROM crm_relationships WHERE org_id = ?", (oid,)))
+    if rel is None:
+        if type is None:
+            if conflict_flag is not None or conflict_note is not None:
+                return {"org_id": oid, "relationship_id": None, "created": False}
+            raise Invalid("type is required to create a relationship")
+        values = {
+            "org_id": oid, "type": type, "tier": tier, "stage": stage,
+            "cadence_days": cadence_days if cadence_days is not None or "cadence_days" in clear
+            else default_cadence(tx, type, tier),
+            "next_step": next_step, "next_step_due": next_step_due, "owner_org_id": owner,
+            "qb_customer_ids": _uniq(str(q) for q in (qb_customer_ids or [])), "notes": notes,
+        }
+        rid = tx.insert("crm_relationships", values)
+        tx.add_source("relationship", rid, source, source_ref)
+        return {"org_id": oid, "relationship_id": rid, "created": True}
+
+    updates: dict = {}
+    for key, value in (("type", type), ("tier", tier), ("stage", stage), ("cadence_days", cadence_days),
+                       ("next_step", next_step), ("next_step_due", next_step_due), ("owner_org_id", owner),
+                       ("notes", notes)):
+        if value is not None:
+            updates[key] = value
+    new_type = updates.get("type", rel["type"])
+    new_tier = updates.get("tier", rel["tier"])
+    if cadence_days is None and "cadence_days" not in clear:
+        old_default = default_cadence(tx, rel["type"], rel["tier"])
+        if rel["cadence_days"] == old_default and (new_type, new_tier) != (rel["type"], rel["tier"]):
+            updates["cadence_days"] = default_cadence(tx, new_type, new_tier)
+    if qb_customer_ids:
+        updates["qb_customer_ids"] = _uniq([*rel["qb_customer_ids"], *(str(q) for q in qb_customer_ids)])
+    for field in clear:
+        if field == "qb_customer_ids":
+            updates[field] = []
+        elif field in ("tier", "stage", "cadence_days", "next_step", "next_step_due", "owner_org_id", "notes"):
+            updates[field] = None
+        elif field in ("conflict_flag", "conflict_note"):
+            upsert_org(tx, org_id=oid, clear=[field], source=source, source_ref=source_ref)
+        else:
+            raise Invalid(f"cannot clear {field!r} on a relationship")
+    if updates:
+        tx.update("crm_relationships", rel["id"], updates)
+    tx.add_source("relationship", rel["id"], source, source_ref)
+    return {"org_id": oid, "relationship_id": rel["id"], "created": False}
+
+
+def add_org_link(tx: Tx, from_org_id: int, label: str, *, to_org_id: int | None = None,
+                 source: str = "manual") -> int:
+    from_org_id = canonical_org(tx, from_org_id)
+    to_org_id = canonical_org(tx, to_org_id) if to_org_id is not None else None
+    row = tx.one("SELECT id FROM crm_org_links WHERE from_org_id = ? AND label = ? AND to_org_id IS ?",
+                 (from_org_id, label, to_org_id))
+    if row:
+        return row["id"]
+    return tx.insert("crm_org_links", {"from_org_id": from_org_id, "to_org_id": to_org_id,
+                                       "label": label, "source": source})
+
+
+# --- touches ------------------------------------------------------------------------------------
+
+def record_touch(tx: Tx, *, person_id=None, org_id=None, channel: str, direction: str | None = None,
+                 at, subject: str | None = None, source: str, source_ref: str | None = None,
+                 event_key: str | None = None, via: str | None = None,
+                 dedupe_minutes: int | None = None) -> tuple[int, str]:
+    """Record one interaction with one person (or with an org when no person is known).
+
+    Idempotent: a touch already recorded from the same source and reference, or for the same
+    event, is not added again. With dedupe_minutes, a meeting from a second source (a Fireflies
+    transcript of a calendar event) within that many minutes counts as the same touch.
+    Returns (touch id, 'added' | 'exists' | 'attached').
+    """
+    _check(channel, CHANNELS, "channel")
+    _check(direction, DIRECTIONS, "direction")
+    pid = canonical_person(tx, person_id) if person_id is not None else None
+    oid = canonical_org(tx, org_id) if org_id is not None else None
+    if pid is not None and oid is None:
+        oid = person_org_for_email(tx, via) if via and "@" in via else None
+        if oid is None:
+            oid = primary_org(tx, pid)
+    if pid is None and oid is None:
+        raise Invalid("a touch needs a person or an org")
+    at_iso, at_ts = timeutil.to_store(at)
+    source_ref = None if source_ref is None else str(source_ref)
+    if not event_key:
+        event_key = f"{source}:{source_ref}" if source_ref else f"{source}:{uuid.uuid4().hex}"
+    who_sql = "t.person_id = ?" if pid is not None else "t.person_id IS NULL AND t.org_id = ?"
+    who = pid if pid is not None else oid
+
+    if source_ref:
+        row = tx.one(f"SELECT t.id FROM crm_touches t JOIN crm_sources s ON s.record_type = 'touch' "
+                     f"AND s.record_id = t.id WHERE s.source = ? AND s.source_ref = ? AND {who_sql}",
+                     (source, source_ref, who))
+        if row:
+            tx.add_source("touch", row["id"], source, source_ref)
+            return row["id"], "exists"
+    row = tx.one(f"SELECT t.id, t.source FROM crm_touches t WHERE t.event_key = ? AND {who_sql}", (event_key, who))
+    if row:
+        tx.add_source("touch", row["id"], source, source_ref or "")
+        return row["id"], "exists" if row["source"] == source else "attached"
+    if dedupe_minutes and channel == "meeting":
+        window = int(dedupe_minutes) * 60
+        row = tx.one(f"SELECT t.id FROM crm_touches t WHERE t.channel = 'meeting' AND {who_sql} "
+                     f"AND t.source != ? AND ABS(t.at_ts - ?) <= ? ORDER BY ABS(t.at_ts - ?) LIMIT 1",
+                     (who, source, at_ts, window, at_ts))
+        if row:
+            tx.add_source("touch", row["id"], source, source_ref or "")
+            return row["id"], "attached"
+    tid = tx.insert("crm_touches", {
+        "person_id": pid, "org_id": oid, "channel": channel, "direction": direction,
+        "at": at_iso, "at_ts": at_ts, "subject": (subject or "").strip()[:300] or None,
+        "source": source, "source_ref": source_ref, "event_key": event_key, "via": via,
+        "logged_by": tx.caller,
+    })
+    tx.add_source("touch", tid, source, source_ref or "")
+    return tid, "added"
+
+
+# --- merges --------------------------------------------------------------------------------------
+
+def _move_sources(tx: Tx, record_type: str, from_id: int, to_id: int) -> None:
+    for s in tx.all("SELECT * FROM crm_sources WHERE record_type = ? AND record_id = ?", (record_type, from_id)):
+        dup = tx.one("SELECT id FROM crm_sources WHERE record_type = ? AND record_id = ? AND field = ? "
+                     "AND source = ? AND source_ref = ?", (record_type, to_id, s["field"], s["source"], s["source_ref"]))
+        if dup:
+            tx.delete("crm_sources", s["id"])
+        else:
+            tx.update("crm_sources", s["id"], {"record_id": to_id})
+
+
+def _join_text(a: str | None, b: str | None) -> str | None:
+    if a and b and b not in a:
+        return f"{a}\n{b}"
+    return a or b
+
+
+def merge_people(tx: Tx, keep_id, merge_id, *, reason: str, by: str) -> int:
+    """Merge one person into another. Logged in crm_merges and undoable as one batch."""
+    keep, gone = canonical_person(tx, keep_id), canonical_person(tx, merge_id)
+    if keep == gone:
+        raise Invalid("cannot merge a person into itself")
+    kp, gp = tx.get("crm_people", keep), tx.get("crm_people", gone)
+    if (kp["do_not_contact"] or gp["do_not_contact"]) and not tx.is_human:
+        raise PermissionDenied("an automated caller cannot merge a do_not_contact person")
+    with tx.sub_batch() as batch:
+        for table in ("crm_person_emails", "crm_person_phones"):
+            for r in tx.all(f"SELECT id FROM {table} WHERE person_id = ?", (gone,)):
+                tx.update(table, r["id"], {"person_id": keep})
+        keep_primary = tx.one("SELECT id FROM crm_affiliations WHERE person_id = ? AND is_primary = 1 "
+                              "AND end_date IS NULL", (keep,))
+        for a in tx.all("SELECT * FROM crm_affiliations WHERE person_id = ?", (gone,)):
+            dup = tx.one("SELECT * FROM crm_affiliations WHERE person_id = ? AND org_id = ? AND role = ?",
+                         (keep, a["org_id"], a["role"]))
+            if dup:
+                if dup["end_date"] and not a["end_date"]:
+                    tx.update("crm_affiliations", dup["id"], {"end_date": None})
+                _move_sources(tx, "affiliation", a["id"], dup["id"])
+                tx.delete("crm_affiliations", a["id"])
+            else:
+                tx.update("crm_affiliations", a["id"], {
+                    "person_id": keep, "is_primary": 0 if keep_primary else a["is_primary"]})
+        for t in tx.all("SELECT * FROM crm_touches WHERE person_id = ?", (gone,)):
+            dup = tx.one("SELECT id FROM crm_touches WHERE person_id = ? AND event_key = ?", (keep, t["event_key"]))
+            if dup:
+                _move_sources(tx, "touch", t["id"], dup["id"])
+                tx.delete("crm_touches", t["id"])
+            else:
+                tx.update("crm_touches", t["id"], {"person_id": keep})
+        _move_sources(tx, "person", gone, keep)
+        updates = {}
+        if gp["full_name"] and gp["name_quality"] > kp["name_quality"]:
+            updates.update(full_name=gp["full_name"], name_quality=gp["name_quality"], name_source=gp["name_source"])
+        for key in ("title", "linkedin"):
+            if not kp[key] and gp[key]:
+                updates[key] = gp[key]
+        if gp["notes"]:
+            updates["notes"] = _join_text(kp["notes"], gp["notes"])
+        if gp["tags"]:
+            updates["tags"] = _uniq([*kp["tags"], *gp["tags"]])
+        if gp["do_not_contact"]:
+            updates["do_not_contact"] = 1
+        if updates:
+            tx.update("crm_people", keep, updates)
+        tx.update("crm_people", gone, {"merged_into_id": keep})
+    return tx.insert("crm_merges", {"record_type": "person", "kept_id": keep, "merged_id": gone,
+                                    "reason": reason, "by": by, "at": timeutil.now_iso(), "batch_id": batch})
+
+
+def merge_orgs(tx: Tx, keep_id, merge_id, *, reason: str, by: str) -> int:
+    """Merge one org into another. Logged in crm_merges and undoable as one batch."""
+    keep, gone = canonical_org(tx, keep_id), canonical_org(tx, merge_id)
+    if keep == gone:
+        raise Invalid("cannot merge an org into itself")
+    ko, go = tx.get("crm_orgs", keep), tx.get("crm_orgs", gone)
+    with tx.sub_batch() as batch:
+        for r in tx.all("SELECT id FROM crm_org_domains WHERE org_id = ?", (gone,)):
+            tx.update("crm_org_domains", r["id"], {"org_id": keep})
+        for a in tx.all("SELECT * FROM crm_affiliations WHERE org_id = ?", (gone,)):
+            dup = tx.one("SELECT * FROM crm_affiliations WHERE person_id = ? AND org_id = ? AND role = ?",
+                         (a["person_id"], keep, a["role"]))
+            if dup:
+                if dup["end_date"] and not a["end_date"]:
+                    tx.update("crm_affiliations", dup["id"], {"end_date": None})
+                _move_sources(tx, "affiliation", a["id"], dup["id"])
+                tx.delete("crm_affiliations", a["id"])
+            else:
+                tx.update("crm_affiliations", a["id"], {"org_id": keep})
+        for t in tx.all("SELECT * FROM crm_touches WHERE org_id = ?", (gone,)):
+            dup = None
+            if t["person_id"] is None:
+                dup = tx.one("SELECT id FROM crm_touches WHERE person_id IS NULL AND org_id = ? AND event_key = ?",
+                             (keep, t["event_key"]))
+            if dup:
+                _move_sources(tx, "touch", t["id"], dup["id"])
+                tx.delete("crm_touches", t["id"])
+            else:
+                tx.update("crm_touches", t["id"], {"org_id": keep})
+        rk = row_to_dict(tx.one("SELECT * FROM crm_relationships WHERE org_id = ?", (keep,)))
+        rg = row_to_dict(tx.one("SELECT * FROM crm_relationships WHERE org_id = ?", (gone,)))
+        if rg and not rk:
+            tx.update("crm_relationships", rg["id"], {"org_id": keep})
+        elif rg and rk:
+            fill = {k: rg[k] for k in ("tier", "stage", "cadence_days", "next_step", "next_step_due", "owner_org_id")
+                    if rk[k] is None and rg[k] is not None}
+            fill["qb_customer_ids"] = _uniq([*rk["qb_customer_ids"], *rg["qb_customer_ids"]])
+            fill["notes"] = _join_text(rk["notes"], rg["notes"])
+            if fill.get("owner_org_id") == keep:
+                fill.pop("owner_org_id")
+            _move_sources(tx, "relationship", rg["id"], rk["id"])
+            tx.delete("crm_relationships", rg["id"])
+            tx.update("crm_relationships", rk["id"], fill)
+        for r in tx.all("SELECT id, org_id FROM crm_relationships WHERE owner_org_id = ?", (gone,)):
+            tx.update("crm_relationships", r["id"], {"owner_org_id": None if r["org_id"] == keep else keep})
+        for col in ("from_org_id", "to_org_id"):
+            for r in tx.all(f"SELECT * FROM crm_org_links WHERE {col} = ?", (gone,)):
+                other = r["to_org_id"] if col == "from_org_id" else r["from_org_id"]
+                if other == keep:
+                    tx.delete("crm_org_links", r["id"])
+                else:
+                    tx.update("crm_org_links", r["id"], {col: keep})
+        _move_sources(tx, "org", gone, keep)
+        alias_names = [*ko["aliases"], *go["aliases"]]
+        gone_is_placeholder = "." in go["name"] and " " not in go["name"]
+        if not gone_is_placeholder and ident.org_name_key(go["name"]) != ident.org_name_key(ko["name"]):
+            alias_names.append(go["name"])
+        updates = {"aliases": _uniq(alias_names),
+                   "tags": _uniq([*ko["tags"], *go["tags"]]),
+                   "billing_emails": _uniq([*ko["billing_emails"], *go["billing_emails"]])}
+        for key in ("website", "segment", "hq", "entity_id", "suggested_kind"):
+            if ko[key] is None and go[key] is not None:
+                updates[key] = go[key]
+        if ko["kind"] == "other" and go["kind"] != "other":
+            updates["kind"] = go["kind"]
+        if go["conflict_flag"]:
+            updates["conflict_flag"] = 1
+            updates["conflict_note"] = _join_text(ko["conflict_note"], go["conflict_note"])
+        if go["notes"]:
+            updates["notes"] = _join_text(ko["notes"], go["notes"])
+        tx.update("crm_orgs", keep, updates)
+        tx.update("crm_orgs", gone, {"merged_into_id": keep})
+    return tx.insert("crm_merges", {"record_type": "org", "kept_id": keep, "merged_id": gone,
+                                    "reason": reason, "by": by, "at": timeutil.now_iso(), "batch_id": batch})
+
+
+# --- review queue ------------------------------------------------------------------------------
+
+def queue_review(tx: Tx, record_type: str, a_id, b_id, reason: str, evidence: dict | None = None) -> int | None:
+    """Queue two records for a human to decide whether they are the same. Never re-queues a pair."""
+    if a_id is None or b_id is None or a_id == b_id:
+        return None
+    a, b = sorted((int(a_id), int(b_id)))
+    if tx.one("SELECT id FROM crm_review_queue WHERE record_type = ? AND a_id = ? AND b_id = ?",
+              (record_type, a, b)):
+        return None
+    return tx.insert("crm_review_queue", {"record_type": record_type, "a_id": a, "b_id": b,
+                                          "reason": reason, "evidence": evidence or {}})
+
+
+def resolve_review(tx: Tx, item_id: int, action: str, *, keep: str | None = None) -> dict:
+    """Resolve a review item.
+
+    same: merge the two records. moved: merge, and end the older record's affiliations at orgs
+    the newer one is not at (the person changed firms). different: never suggest the pair again.
+    """
+    item = row_to_dict(tx.one("SELECT * FROM crm_review_queue WHERE id = ?", (item_id,)))
+    if item is None:
+        raise NotFound(f"review item {item_id} not found")
+    if item["status"] != "open":
+        raise Conflict(f"review item {item_id} is already {item['status']}")
+    if action not in ("same", "moved", "different"):
+        raise Invalid("action must be 'same', 'moved' or 'different'")
+    table = "crm_people" if item["record_type"] == "person" else "crm_orgs"
+    a, b = canonical(tx, table, item["a_id"]), canonical(tx, table, item["b_id"])
+    stamp = timeutil.now_iso()
+    out = {"review_id": item_id, "action": action}
+    if action == "different":
+        tx.update("crm_review_queue", item_id, {"status": "rejected", "resolution": action,
+                                                "resolved_at": stamp, "resolved_by": tx.caller})
+        return out
+    # One batch for the affiliation changes, the merge and the item's status, so undoing the
+    # merge (crm_undo merge_id=...) puts all of it back and reopens the item.
+    with tx.sub_batch():
+        _resolve_merge(tx, item, action, a, b, keep, out)
+        tx.update("crm_review_queue", item_id, {"status": "merged", "resolution": action,
+                                                "resolved_at": stamp, "resolved_by": tx.caller})
+    return out
+
+
+def _resolve_merge(tx: Tx, item: dict, action: str, a: int, b: int, keep: str | None, out: dict) -> None:
+    if a != b:
+        keep_id, gone_id = (b, a) if keep == "b" else (a, b)
+        if action == "moved" and item["record_type"] == "person":
+            newer_orgs = {r["org_id"] for r in tx.all(
+                "SELECT org_id FROM crm_affiliations WHERE person_id = ? AND end_date IS NULL", (b,))}
+            first = tx.one("SELECT MIN(at_ts) AS ts FROM crm_touches WHERE person_id = ?", (b,))
+            end = (timeutil.local_date_of_ts(first["ts"]) if first and first["ts"] else timeutil.today()).isoformat()
+            for r in tx.all("SELECT id, org_id FROM crm_affiliations WHERE person_id = ? AND end_date IS NULL", (a,)):
+                if r["org_id"] not in newer_orgs:
+                    tx.update("crm_affiliations", r["id"], {"end_date": end, "is_primary": 0})
+            for r in tx.all("SELECT id FROM crm_affiliations WHERE person_id = ? AND end_date IS NULL", (b,)):
+                tx.update("crm_affiliations", r["id"], {"is_primary": 1})
+                break
+        merge = merge_people if item["record_type"] == "person" else merge_orgs
+        out["merge_id"] = merge(tx, keep_id, gone_id, reason=f"review:{item['reason']}", by=tx.caller)
+        out["kept_id"] = keep_id

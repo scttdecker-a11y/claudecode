@@ -1,0 +1,19 @@
+# Data never belongs in this repository: it is public.
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+crm.toml
+exports/
+inputs/
+*.jsonl
+!tests/fixtures/*.jsonl
+
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+.pytest_cache/
+build/
+dist/
