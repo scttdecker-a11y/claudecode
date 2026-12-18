@@ -197,8 +197,11 @@ def run_ui(config, *, port: int = 8765, caller: str | None = None, open_browser:
         crm.close()
         _print({"error": "cannot_start", "message": str(exc)})
         return 1
-    _print({"url": server.url, "caller": caller, "db": str(config.db_path), "logos": len(logo_map),
-            "note": "listening on this machine only; Ctrl-C stops it"})
+    out = {"url": server.url, "caller": caller, "db": str(config.db_path), "logos": len(logo_map),
+           "brand": server.ui.brand["name"], "note": "listening on this machine only; Ctrl-C stops it"}
+    if server.ui.brand_problems:
+        out["brand_problems"] = server.ui.brand_problems
+    _print(out)
     sys.stdout.flush()
     if open_browser:
         webbrowser.open(server.url)

@@ -298,6 +298,10 @@ a link to open it. It is laid out like the familiar sales CRMs:
 Every read and write goes through the tool functions, as the caller given by `--caller` (default: the
 first of `human_callers`), so the change log, undo, data zones and the do-not-contact rule all apply.
 
+Branding: the `[ui]` table in crm.toml names the app and sets its mark or logo, its colours and its
+heading font (see crm.example.toml). The firm's own values live there, not in this repository. Colours
+must be `#rrggbb` and the logo a local image file; anything else is left out and `crm ui` says why.
+
 Safety: the app listens on the loopback address only and refuses other `Host` headers. The printed link
 carries a random token (or `CRM_UI_TOKEN`); opening it sets an HttpOnly, SameSite=Strict cookie that every
 other request needs. API calls are JSON POSTs with a custom header, so another site cannot make them.

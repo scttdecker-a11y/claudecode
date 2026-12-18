@@ -69,3 +69,16 @@ zones = ["yours", "public"]
 
 [page]                                      # the CRM page on claude.ai that `crm export-page` feeds
 artifact = ""                               # its link; the scheduled refresh task reads it here
+
+[ui]                                        # how `crm ui` looks; every key is optional
+# name = "Your Firm"                        # the sidebar and the tab title ("Your Firm CRM")
+# mark = "Y"                                # up to three letters in the sidebar mark and the tab icon
+# logo = "~/crm/logo.png"                   # or a logo file instead (.png, .jpg, .webp, .gif, .svg; under 1 MB)
+# accent = "#4f46e5"                        # buttons, links, selection (#rrggbb)
+# accent_2 = "#b45309"                      # a second brand colour: the mark's rule, the current page's edge
+# background = "#f6f6f8"                    # light theme surfaces and text; dark mode keeps its own,
+# paper = "#ffffff"                         #   tinted with ink, and a lighter accent
+# ink = "#1b1b21"
+# muted = "#62626e"
+# line = "#e4e4e9"
+# heading_font = "Georgia, \"Times New Roman\", serif"

@@ -79,6 +79,7 @@ class Config:
     callers: dict = field(default_factory=dict)
     require_registration: bool = False
     page_artifact: str = ""  # [page] artifact: the claude.ai page that `crm export-page` feeds
+    ui: dict = field(default_factory=dict)  # [ui]: the web app's name, mark, logo, colours and heading font
 
     @classmethod
     def load(cls, path: str | os.PathLike | None = None) -> "Config":
@@ -89,6 +90,7 @@ class Config:
                 data = tomllib.load(fh)
             cfg._apply(data.get("crm", data))
             cfg.page_artifact = str((data.get("page") or {}).get("artifact") or "").strip()
+            cfg.ui = dict(data.get("ui") or {}) if isinstance(data.get("ui") or {}, dict) else {}
         env = os.environ
         if env.get("CRM_DB_PATH"):
             cfg.db_path = Path(env["CRM_DB_PATH"])

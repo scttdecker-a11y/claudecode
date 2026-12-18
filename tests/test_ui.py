@@ -1,11 +1,12 @@
 """crm ui: the local web app's server and API. All names, firms and addresses are fictional."""
 
+import base64
 import http.client
 import json
 
 import pytest
 
-from openclaw_crm import CRM, core
+from openclaw_crm import CRM, Config, core
 from openclaw_crm.db import Invalid
 from openclaw_crm.ui.server import UIServer, clean_logos, load_logos, serve_in_thread
 
@@ -220,6 +221,43 @@ def test_the_network_map_and_its_logos(crm, seeded, tmp_path):
     f = tmp_path / "logos.json"
     f.write_text(json.dumps({"rows": [{"domain": "keel.example", "logo": PNG + "<svg>"}]}))
     assert load_logos(f) == {} and load_logos(None) == {}
+
+
+def test_branding_comes_from_the_config(crm, seeded, tmp_path):
+    toml = tmp_path / "crm.toml"
+    toml.write_text('[crm]\nhuman_callers = ["owner"]\n\n[ui]\nname = "Example Advisors"\naccent = "#1A5C7A"\n'
+                    'ink = "navy"\nheading_font = "Georgia, serif"\n')
+    assert Config.load(toml).ui["name"] == "Example Advisors"
+
+    logo = tmp_path / "mark.png"
+    logo.write_bytes(base64.b64decode(PNG.split(",", 1)[1]))
+    crm.config.ui = {**Config.load(toml).ui, "logo": str(logo)}
+    srv = UIServer(crm, "owner", port=0, token=TOKEN)
+    serve_in_thread(srv)
+    try:
+        brand = api(srv, "boot")["brand"]
+        assert brand == {"name": "Example Advisors", "mark": "E", "accent": "#1a5c7a", "heading_font": "Georgia, serif",
+                         "logo": True}  # "navy" is not a #rrggbb colour, so it is left out
+        assert srv.ui.brand_problems == ["[ui] ink is not a #rrggbb colour"]
+        res, body = request(srv, "GET", "/brand/logo")
+        assert res.status == 200 and res.getheader("Content-Type") == "image/png" and body == logo.read_bytes()
+        res, _ = request(srv, "GET", "/brand/logo", cookie=False)
+        assert res.status == 401
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    crm.config.ui = {"logo": str(tmp_path / "mark.html"), "heading_font": "x;}body{color:red"}
+    srv = UIServer(crm, "owner", port=0, token=TOKEN)
+    serve_in_thread(srv)
+    try:
+        assert api(srv, "boot")["brand"] == {"name": "CRM", "mark": "C", "logo": False}
+        assert len(srv.ui.brand_problems) == 2
+        res, _ = request(srv, "GET", "/brand/logo")
+        assert res.status == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_listens_on_this_machine_only(crm):

@@ -44,6 +44,50 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' 
 # A logo is shown only as a base64 data URL of an image type a browser draws without running anything.
 LOGO = re.compile(r"data:image/(png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=]+")
 
+# Branding, from crm.toml [ui]. Colours are #rrggbb; anything else is dropped, so nothing but a colour, a
+# font list or text reaches the page.
+HEX = re.compile(r"#[0-9a-fA-F]{6}")
+FONT = re.compile(r"[A-Za-z0-9 ,'\"-]{1,120}")
+BRAND_COLORS = ("accent", "accent_2", "background", "paper", "ink", "muted", "line")
+LOGO_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+              ".gif": "image/gif", ".svg": "image/svg+xml"}
+MAX_LOGO = 1 << 20
+
+
+def clean_brand(ui: dict | None) -> tuple[dict, tuple[bytes, str] | None, list[str]]:
+    """The brand the page may use, the logo's bytes and type (or None), and what was left out and why."""
+    ui = ui if isinstance(ui, dict) else {}
+    problems = []
+    name = " ".join(str(ui.get("name") or "").split())[:40] or "CRM"
+    mark = "".join(ch for ch in str(ui.get("mark") or "") if ch.isalnum())[:3] or name[:1].upper()
+    brand = {"name": name, "mark": mark}
+    for key in BRAND_COLORS:
+        value = str(ui.get(key) or "").strip()
+        if value and HEX.fullmatch(value):
+            brand[key] = value.lower()
+        elif value:
+            problems.append(f"[ui] {key} is not a #rrggbb colour")
+    font = str(ui.get("heading_font") or "").strip()
+    if font and FONT.fullmatch(font):
+        brand["heading_font"] = font
+    elif font:
+        problems.append("[ui] heading_font may hold only font names, commas and quotes")
+    logo = None
+    if ui.get("logo"):
+        path = Path(str(ui["logo"])).expanduser()
+        kind = LOGO_TYPES.get(path.suffix.lower())
+        try:
+            if not kind:
+                raise ValueError("it must be a .png, .jpg, .webp, .gif or .svg file")
+            if path.stat().st_size > MAX_LOGO:
+                raise ValueError("it is over 1 MB")
+            logo = (path.read_bytes(), kind)
+        except (OSError, ValueError) as exc:
+            problems.append(f"[ui] logo left out: {exc}")
+    brand["logo"] = logo is not None
+    return brand, logo, problems
+
+
 # The tools the UI may call by name. crm_import and the snapshot are left to the CLI and agents.
 WRITE_TOOLS = ("crm_upsert_org", "crm_upsert_person", "crm_log_touch", "crm_set_relationship",
                "crm_set_opportunity", "crm_set_conflict", "crm_review_queue", "crm_undo")
@@ -57,6 +101,7 @@ class UI:
         self.caller = caller
         self.access = crm.access_for(caller)
         self.logos = clean_logos(logos)
+        self.brand, self.logo, self.brand_problems = clean_brand(crm.config.ui)
         self.tools = {fn.__name__: fn for fn, _ in build_tools(crm)}
         self.reads = {"boot": self.boot, "home": self.home, "orgs": self.orgs, "people": self.people,
                       "org": self.org, "person": self.person, "pipeline": self.pipeline,
@@ -87,6 +132,7 @@ class UI:
         from .. import timeutil
         return {
             "caller": self.caller, "human": cfg.is_human(self.caller), "access": self.access.describe(),
+            "brand": self.brand,
             "today": timeutil.today().isoformat(),
             "badges": {"due": sum(1 for r in rels if r["due"]), "review": review},
             "enums": {"org_kinds": list(core.ORG_KINDS), "rel_types": list(core.REL_TYPES),
@@ -261,6 +307,13 @@ class Handler(BaseHTTPRequestHandler):
             if not self._cookie_ok():
                 return self._text(HTTPStatus.UNAUTHORIZED, "Not signed in.")
             return self._file(url.path[len("/static/"):])
+        if url.path == "/brand/logo":
+            if not self._cookie_ok():
+                return self._text(HTTPStatus.UNAUTHORIZED, "Not signed in.")
+            if not self.server.ui.logo:
+                return self._text(HTTPStatus.NOT_FOUND, "No logo is set.")
+            body, kind = self.server.ui.logo
+            return self._send(HTTPStatus.OK, body, kind)
         if url.path == "/favicon.ico":
             return self._send(HTTPStatus.NO_CONTENT, b"", "text/plain")
         return self._text(HTTPStatus.NOT_FOUND, "Not found.")
@@ -340,4 +393,4 @@ def serve_in_thread(server: UIServer) -> threading.Thread:
     return t
 
 
-__all__ = ["UI", "UIServer", "WRITE_TOOLS", "clean_logos", "load_logos", "serve_in_thread"]
+__all__ = ["UI", "UIServer", "WRITE_TOOLS", "clean_brand", "clean_logos", "load_logos", "serve_in_thread"]

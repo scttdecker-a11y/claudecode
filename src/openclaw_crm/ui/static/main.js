@@ -39,7 +39,7 @@ async function render({ keep = false } = {}) {
     main.className = 'main' + (page.flush ? ' flush' : '');
     main.replaceChildren(page.node);
     crumbs(page.crumbs || [page.title]);
-    document.title = page.title + ' · CRM';
+    document.title = page.title + ' · ' + (state.brandTitle || 'CRM');
     if (keep) {
       main.scrollTop = scroll;
       const again = focusKey && main.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`);
@@ -75,6 +75,68 @@ async function loadBoot() {
   const rev = $('#badge-review');
   rev.textContent = String(b.review);
   rev.hidden = !b.review;
+}
+
+// ---------- branding (crm.toml [ui]): name, mark or logo, colours, heading font ----------
+// The server sends only #rrggbb colours, a font list, text and a mark of letters and digits.
+const BRAND_KEYS = ['--accent', '--accent-hover', '--accent-soft', '--accent-ink', '--bg', '--panel', '--panel-2', '--line',
+  '--line-2', '--text', '--muted', '--faint', '--gray-soft', '--font-head', '--brand-2'];
+const mix = (a, pct, b) => `color-mix(in srgb, ${a} ${pct}%, ${b})`;
+function brandVars(b, dark) {
+  const v = {};
+  if (b.heading_font) v['--font-head'] = b.heading_font;
+  if (b.accent_2) v['--brand-2'] = b.accent_2;
+  if (!dark) {
+    const paper = b.paper || '#ffffff';
+    if (b.accent) Object.assign(v, { '--accent': b.accent, '--accent-hover': mix(b.accent, 82, '#000'), '--accent-soft': mix(b.accent, 10, paper), '--accent-ink': b.accent });
+    if (b.background) v['--bg'] = b.background;
+    if (b.paper) Object.assign(v, { '--panel': b.paper, '--panel-2': mix(b.paper, 55, b.background || b.paper) });
+    if (b.line) Object.assign(v, { '--line': b.line, '--line-2': mix(b.line, 50, paper) });
+    if (b.ink) v['--text'] = b.ink;
+    if (b.muted) Object.assign(v, { '--muted': b.muted, '--faint': mix(b.muted, 65, paper) });
+    if (b.background && b.line) v['--gray-soft'] = mix(b.background, 65, b.line);
+  } else {
+    if (b.accent) Object.assign(v, { '--accent': mix(b.accent, 75, '#fff'), '--accent-hover': mix(b.accent, 62, '#fff'), '--accent-soft': mix(b.accent, 45, '#16171b'), '--accent-ink': mix(b.accent, 35, '#fff') });
+    if (b.ink) Object.assign(v, { '--bg': mix(b.ink, 30, '#0e0f12'), '--panel': mix(b.ink, 22, '#17181c'), '--panel-2': mix(b.ink, 26, '#1b1c21') });
+  }
+  return v;
+}
+function favicon(b, dark) {
+  let link = document.querySelector('link[rel="icon"]');
+  if (!link) { link = h('link', { rel: 'icon' }); document.head.append(link); }
+  if (b.logo) { link.href = '/brand/logo'; return; }
+  const fill = /^#[0-9a-f]{6}$/i.test(b.accent || '') ? b.accent : (dark ? '#7c74ff' : '#4f46e5');
+  const serif = /serif/i.test(b.heading_font || '') && !/sans-serif/i.test(b.heading_font || '');
+  const mark = String(b.mark || 'C').replace(/[^\p{L}\p{N}]/gu, '').slice(0, 3) || 'C';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="${fill}"/>`
+    + `<text x="16" y="22.5" font-size="${mark.length > 1 ? 13 : 19}" font-weight="700" text-anchor="middle" fill="#fff" `
+    + `font-family="${serif ? 'Georgia, serif' : 'Helvetica, Arial, sans-serif'}">${mark}</text></svg>`;
+  link.href = 'data:image/svg+xml,' + encodeURIComponent(svg);
+}
+function applyBrand(b) {
+  if (!b) return;
+  const name = $('#brand-name');
+  const markEl = $('#brand-mark');
+  name.replaceChildren(h('span', { class: 'brand-title' }, b.name));
+  const crmInName = /\bCRM\b/i.test(b.name);
+  if (!crmInName) name.append(h('span', { class: 'brand-sub' }, 'CRM'));
+  state.brandTitle = crmInName ? b.name : b.name + ' CRM';
+  if (b.logo) {
+    markEl.classList.add('has-logo');
+    markEl.replaceChildren(h('img', { src: '/brand/logo', alt: '' }));
+  } else {
+    markEl.textContent = b.mark || 'C';
+  }
+  const root = document.documentElement;
+  if (b.heading_font) root.classList.add('brand-font');
+  const dark = matchMedia('(prefers-color-scheme: dark)');
+  const paint = () => {
+    for (const k of BRAND_KEYS) root.style.removeProperty(k);
+    for (const [k, v] of Object.entries(brandVars(b, dark.matches))) root.style.setProperty(k, v);
+    favicon(b, dark.matches);
+  };
+  paint();
+  dark.addEventListener('change', paint);
 }
 
 state.refresh = async () => { await Promise.all([render({ keep: true }), loadBoot().catch(() => {})]); };
@@ -222,6 +284,7 @@ async function start() {
       ? 'This tab is not signed in. Open the link that crm ui printed.' : e.message));
     return;
   }
+  applyBrand(state.boot.brand);
   const who = state.boot.caller;
   $('#whoami').replaceChildren(avatar(who, { size: 'sm' }), h('span', null, who, state.boot.human ? '' : ' (agent view)'));
   window.addEventListener('hashchange', () => render());

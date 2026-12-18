@@ -44,6 +44,7 @@ sync jobs. No UI. Read README.md for the design; this file is the working rules.
 - The web app binds 127.0.0.1 only and needs the token cookie and the `X-CRM-UI` header; its writes go
   through the tool functions (never `core` directly). In `static/`, data goes into the page with
   `textContent`/`h()` only, never `innerHTML`; keep the CSP free of `unsafe-inline`.
+- The web app's branding (the firm's name, logo, colours) comes from crm.toml `[ui]`; never put it in code.
 - Page files (`crm export-page`) carry no phones and no emails except as a nameless person's name;
   the page's link lives in crm.toml (`[page] artifact`), never in the repo.
 
