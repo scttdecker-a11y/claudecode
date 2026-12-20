@@ -145,8 +145,12 @@ def find_org_by_domain(x, domain: str | None) -> int | None:
     domain = ident.normalize_domain(domain)
     if not domain:
         return None
-    row = _c(x).execute("SELECT org_id FROM crm_org_domains WHERE domain = ?", (domain,)).fetchone()
-    return canonical_org(x, row["org_id"]) if row else None
+    # The exact domain first (an org given a subdomain on purpose), then the main domain it belongs to.
+    for d in _uniq([domain, ident.org_domain(domain)]):
+        row = _c(x).execute("SELECT org_id FROM crm_org_domains WHERE domain = ?", (d,)).fetchone()
+        if row:
+            return canonical_org(x, row["org_id"])
+    return None
 
 
 def find_orgs_by_name(x, name: str | None) -> list[int]:
@@ -202,7 +206,7 @@ def primary_org(x, pid: int) -> int | None:
 def _skip_domain(tx: Tx, domain: str | None) -> bool:
     cfg = _cfg(tx)
     return (not domain or ident.is_webmail(domain, cfg.extra_webmail_domains)
-            or domain in cfg.internal_domains)
+            or domain in cfg.internal_domains or ident.domain_in(domain, cfg.ignored_domains))
 
 
 # --- orgs ------------------------------------------------------------------------------------
@@ -210,7 +214,8 @@ def _skip_domain(tx: Tx, domain: str | None) -> bool:
 def ensure_org_for_domain(tx: Tx, domain: str | None, *, source: str, source_ref: str = "") -> int | None:
     """The org that owns a domain, created as kind 'other' when the domain is new.
 
-    Webmail and the owner's internal domains never create an org.
+    A new org gets the main domain (emails.vendor.com gives vendor.com). Webmail, the owner's internal
+    domains and ignored domains never create an org.
     """
     domain = ident.normalize_domain(domain)
     if _skip_domain(tx, domain):
@@ -218,30 +223,32 @@ def ensure_org_for_domain(tx: Tx, domain: str | None, *, source: str, source_ref
     existing = find_org_by_domain(tx, domain)
     if existing:
         return existing
+    main = ident.org_domain(domain)
     ents = tx.crm.entities
-    info = ents.engagement_info(domain) or {}
-    entity_id = info.get("entity_id") or ents.match(domains=[domain])
+    info = ents.engagement_info(domain) or ents.engagement_info(main) or {}
+    entity_id = info.get("entity_id") or ents.match(domains=_uniq([domain, main]))
     if entity_id:
         row = tx.one("SELECT id FROM crm_orgs WHERE entity_id = ? AND merged_into_id IS NULL", (entity_id,))
         if row:
-            _add_domain(tx, row["id"], domain)
+            _add_domain(tx, row["id"], main)
             return row["id"]
     kind = ident.map_org_kind(ents.entity_kind(entity_id)) if entity_id else None
     oid = tx.insert("crm_orgs", {
-        "name": info.get("name") or ents.entity_name(entity_id) or ident.org_name_from_domain(domain),
+        "name": info.get("name") or ents.entity_name(entity_id) or ident.org_name_from_domain(main),
         "kind": kind or "other",
         "suggested_kind": info.get("suggested_type"),
         "entity_id": entity_id,
     })
-    _add_domain(tx, oid, domain)
+    _add_domain(tx, oid, main)
     tx.add_source("org", oid, source, source_ref)
     return oid
 
 
 def _add_domain(tx: Tx, oid: int, domain: str) -> None:
     tx.insert("crm_org_domains", {"domain": domain, "org_id": oid})
-    # Touches recorded before the domain had an org pick it up now.
-    for row in tx.all("SELECT id FROM crm_touches WHERE org_id IS NULL AND via LIKE ?", (f"%@{domain}",)):
+    # Touches recorded before the domain had an org pick it up now, its subdomains' included.
+    for row in tx.all("SELECT id FROM crm_touches WHERE org_id IS NULL AND (via LIKE ? OR via LIKE ?)",
+                      (f"%@{domain}", f"%@%.{domain}")):
         tx.update("crm_touches", row["id"], {"org_id": oid})
 
 

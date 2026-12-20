@@ -9,6 +9,8 @@ owner_emails = ["you@yourfirm.example"]     # your own addresses: direction, nev
 internal_domains = ["yourfirm.example"]     # never an org to track
 excluded_accounts = []                      # mailboxes whose mail is ignored
 human_callers = ["yourname"]                # callers treated as you (may edit do_not_contact people)
+ignored_domains = []                        # senders never made an org, person or touch, with
+                                            # their subdomains, e.g. ["airline.example"]
 
 mail_max_participants = 12                  # bigger messages count only the sender
 calendar_max_attendees = 25

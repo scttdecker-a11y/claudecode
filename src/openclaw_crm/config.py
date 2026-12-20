@@ -54,6 +54,7 @@ class Config:
     extra_webmail_domains: list[str] = field(default_factory=list)
     extra_role_localparts: list[str] = field(default_factory=list)
     internal_domains: list[str] = field(default_factory=list)  # the owner's own firm; never an org to track
+    ignored_domains: list[str] = field(default_factory=list)  # senders to skip, with their subdomains: no org, person or touch
     mail_max_participants: int = 12
     calendar_max_attendees: int = 25
     meeting_dedupe_minutes: int = 30
@@ -111,6 +112,7 @@ class Config:
         cfg.owner_emails = [e.lower() for e in cfg.owner_emails]
         cfg.excluded_accounts = [e.lower() for e in cfg.excluded_accounts]
         cfg.internal_domains = [d.lower() for d in cfg.internal_domains]
+        cfg.ignored_domains = [d.strip().lower() for d in cfg.ignored_domains if d and d.strip()]
         return cfg
 
     def _apply(self, data: dict) -> None:

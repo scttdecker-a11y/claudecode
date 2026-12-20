@@ -9,7 +9,8 @@ The rules from the brief:
 * The same name at different domains goes to a review queue, never an automatic merge.
 * A signature or calendar display name beats an email local part; initials-only
   names stay until a better source appears.
-* Webmail domains never create an org.
+* Webmail domains never create an org; an org gets the main domain, not a sender's subdomain.
+* Ignored domains (crm.toml) are senders to skip: no org, person or touch.
 * Role mailboxes, conference rooms and meeting bots are not people; accounts-payable
   mailboxes are kept on the org as billing contacts.
 """
@@ -128,6 +129,39 @@ def normalize_domain(value: str | None) -> str | None:
     return text if re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", text) else None
 
 
+# Endings of two labels, where the org's own name is the third label from the right.
+TWO_PART_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "com.au", "net.au", "org.au",
+    "co.nz", "org.nz", "co.jp", "or.jp", "co.kr", "co.in", "com.br", "com.mx", "com.sg", "com.hk",
+    "com.cn", "co.za", "co.il", "com.tr", "com.ar", "co.id", "com.my", "com.ph",
+}
+# Shared hosts: each subdomain is a different firm, so the org's domain keeps one label more.
+SHARED_HOST_SUFFIXES = {
+    "onmicrosoft.com", "github.io", "herokuapp.com", "vercel.app", "netlify.app", "pages.dev", "web.app",
+    "firebaseapp.com", "azurewebsites.net", "blogspot.com", "wixsite.com", "myshopify.com",
+    "squarespace.com", "substack.com", "wordpress.com", "notion.site",
+}
+
+
+def org_domain(value: str | None) -> str | None:
+    """The main domain an org owns: emails.vendor.com and rentals.vendor.com both give vendor.com.
+
+    Two-part country endings (acme.co.uk) and shared hosts (acme.github.io) keep one label more."""
+    domain = normalize_domain(value)
+    if not domain:
+        return None
+    labels = domain.split(".")
+    keep = 2
+    if ".".join(labels[-2:]) in TWO_PART_SUFFIXES or ".".join(labels[-2:]) in SHARED_HOST_SUFFIXES:
+        keep = 3
+    return ".".join(labels[-keep:])
+
+
+def domain_in(domain: str | None, domains: Iterable[str]) -> bool:
+    """True when the domain is one of these or a subdomain of one (at a label boundary)."""
+    return bool(domain) and any(domain == d or domain.endswith("." + d) for d in domains if d)
+
+
 def is_webmail(domain: str | None, extra: Iterable[str] = ()) -> bool:
     return bool(domain) and (domain in WEBMAIL_DOMAINS or domain in set(extra))
 
@@ -142,12 +176,16 @@ def is_ap_mailbox(email: str) -> bool:
 
 
 def classify_address(email: str | None, name: str | None = None, *,
-                     extra_role_localparts: Iterable[str] = ()) -> str:
-    """Return 'person', 'ap', 'role', 'bot' or 'invalid'."""
+                     extra_role_localparts: Iterable[str] = (), ignored_domains: Iterable[str] = ()) -> str:
+    """Return 'person', 'ap', 'role', 'bot', 'ignored' or 'invalid'.
+
+    ignored: the address is at one of ignored_domains or a subdomain of one (vendors' and travel senders)."""
     email = normalize_email(email)
     if not email:
         return "invalid"
     local, domain = split_email(email)
+    if domain_in(domain, ignored_domains):
+        return "ignored"
     core = _local_core(local)
     if domain in BOT_DOMAINS or domain.endswith(".calendar.google.com"):
         return "bot"

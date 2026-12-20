@@ -47,7 +47,8 @@ def _participant(tx: Tx, stats: Stats, email: str, name: str | None, *, name_sou
                  source_ref: str) -> tuple[int | None, int | None]:
     """Resolve one address seen in a source. Returns (person_id, org_id_for_ap_mailbox)."""
     cfg = tx.crm.config
-    kind = ident.classify_address(email, name, extra_role_localparts=cfg.extra_role_localparts)
+    kind = ident.classify_address(email, name, extra_role_localparts=cfg.extra_role_localparts,
+                                  ignored_domains=cfg.ignored_domains)
     if kind == "ap":
         oid = core.ensure_org_for_domain(tx, ident.split_email(email)[1], source=source, source_ref=source_ref)
         if oid:

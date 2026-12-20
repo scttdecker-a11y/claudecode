@@ -172,10 +172,14 @@ In `identity.py` (pure functions) and `core.resolve_person`:
 4. The same full name at different domains is a review item (`moved` ends the old affiliation).
 5. Names keep the best source: manual > import > signature > calendar > mail header > Fireflies >
    email local part; initials lose to a full name.
-6. Unknown domains create an org of kind `other` with `engagement_orgs`' suggested type; webmail and
-   the owner's own domains never create an org.
+6. Unknown domains create an org of kind `other` with `engagement_orgs`' suggested type, under the main
+   domain (`emails.vendor.example` gives `vendor.example`; two-part endings such as `co.uk` and shared
+   hosts such as `github.io` keep one label more). A lookup tries the exact domain first, so an org given
+   a subdomain on purpose stays its own. Webmail and the owner's own domains never create an org.
 7. Role mailboxes, conference rooms and meeting bots are not people; accounts-payable mailboxes become
    billing emails on the org.
+8. `ignored_domains` in crm.toml (each with its subdomains) are senders to skip: the sync jobs make no
+   org, person or touch from them. A person there can still be added by hand.
 
 Merges carry everything along: relationships (and their stage history), opportunities, notes, links,
 conflicts and referrals, and the stricter of the two zones.
