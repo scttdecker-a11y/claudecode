@@ -307,11 +307,13 @@ heading font (see crm.example.toml). The firm's own values live there, not in th
 must be `#rrggbb` and the logo a local image file; anything else is left out and `crm ui` says why.
 
 Safety: the app listens on the loopback address only and refuses other `Host` headers. The printed link
-carries a random token (or `CRM_UI_TOKEN`); opening it sets an HttpOnly, SameSite=Strict cookie that every
+carries a random token (or `CRM_UI_TOKEN`); opening it sets an HttpOnly, SameSite=Lax cookie that every
 other request needs. API calls are JSON POSTs with a custom header, so another site cannot make them.
 Data reaches the page as text only, under a Content-Security-Policy that allows this origin's scripts
 alone; no CDN, no build step. To use it from a laptop, forward the port: `ssh -L 8765:127.0.0.1:8765
-mac-mini`, then open the printed link.
+mac-mini`, then open the printed link. Or keep it on this machine and let a private proxy here reach it,
+such as `tailscale serve --bg --https=443 http://127.0.0.1:8765` (tailnet devices only), and list the
+name it forwards with in crm.toml `[ui] hosts`; the token is still required.
 
 ```bash
 crm ui --open                 # or: crm ui --port 8800 --caller assistant (an agent's view)

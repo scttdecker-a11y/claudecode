@@ -84,3 +84,4 @@ artifact = ""                               # its link; the scheduled refresh ta
 # muted = "#62626e"
 # line = "#e4e4e9"
 # heading_font = "Georgia, \"Times New Roman\", serif"
+# hosts = ["mac-mini.your-tailnet.ts.net"]   # names a proxy on this machine forwards with (tailscale serve)
