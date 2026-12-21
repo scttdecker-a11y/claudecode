@@ -84,6 +84,9 @@ def test_sign_in_with_the_printed_link_only(server):
     res, _ = request(server, "GET", "/")
     again = res.getheader("Set-Cookie") or ""
     assert f"{server.cookie_name}={TOKEN}" in again and "HttpOnly" in again and "SameSite=Lax" in again
+    # The sign-in outlasts a browser restart (a session cookie left a dashboard link landing on the 401 page),
+    # and each visit renews it. A run with a new token still refuses the old cookie.
+    assert "Max-Age=34560000" in cookie and "Max-Age=34560000" in again
     res, body = request(server, "GET", "/")
     assert res.status == 200 and b'<script type="module" src="/static/main.js">' in body
     assert "script-src 'self'" in res.getheader("Content-Security-Policy")
