@@ -5,7 +5,7 @@ same tool functions agents use (tools.build_tools), pinned to one caller (the fi
 so every change lands in the change log with a batch_id the UI can undo.
 
 Safety: the server binds the loopback address and refuses other Host headers (DNS rebinding). The link it
-prints carries a random token; opening it sets an HttpOnly, SameSite=Strict cookie, and every other request
+prints carries a random token; opening it sets an HttpOnly, SameSite=Lax cookie, and every other request
 needs that cookie. API calls are POSTs with JSON and an X-CRM-UI header, so another site cannot make them.
 Data is only ever placed in the page as text (no innerHTML), under a Content-Security-Policy that allows
 this origin's scripts alone. To use it from another computer, forward the port over SSH.
@@ -274,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
     def _host_ok(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
         port = self.server.server_address[1]
-        return host in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        return host in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"} or host in self.server.hosts
 
     def _cookie_ok(self) -> bool:
         cookie = SimpleCookie()
@@ -295,14 +295,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._text(HTTPStatus.MISDIRECTED_REQUEST, "Open the CRM at the address crm ui printed.")
         url = urlsplit(self.path)
         if url.path == "/":
+            cookie = {"Set-Cookie": f"{self.server.cookie_name}={self.server.token}; Path=/; HttpOnly; SameSite=Lax"}
             token = (parse_qs(url.query).get("token") or [""])[0]
             if token and hmac.compare_digest(token, self.server.token):
-                cookie = (f"{self.server.cookie_name}={self.server.token}; Path=/; HttpOnly; SameSite=Strict")
-                return self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
+                return self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": "/", **cookie})
             if not self._cookie_ok():
                 return self._text(HTTPStatus.UNAUTHORIZED,
                                   "Open the link crm ui printed (it carries this session's token).")
-            return self._file("index.html")
+            return self._file("index.html", cookie)  # sent again, so an older cookie takes today's settings
         if url.path.startswith("/static/"):
             if not self._cookie_ok():
                 return self._text(HTTPStatus.UNAUTHORIZED, "Not signed in.")
@@ -318,11 +318,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(HTTPStatus.NO_CONTENT, b"", "text/plain")
         return self._text(HTTPStatus.NOT_FOUND, "Not found.")
 
-    def _file(self, name: str) -> None:
+    def _file(self, name: str, extra: dict | None = None) -> None:
         path = (STATIC / name).resolve()
         if STATIC.resolve() not in path.parents or path.suffix not in TYPES or not path.is_file():
             return self._text(HTTPStatus.NOT_FOUND, "Not found.")
-        self._send(HTTPStatus.OK, path.read_bytes(), TYPES[path.suffix])
+        self._send(HTTPStatus.OK, path.read_bytes(), TYPES[path.suffix], extra)
 
     def do_POST(self):
         if not self._host_ok():
@@ -379,6 +379,9 @@ class UIServer(ThreadingHTTPServer):
         self.token = token or secrets.token_urlsafe(24)
         self.cookie_name = f"crm_ui_{self.server_address[1]}"
         self.verbose = verbose
+        # [ui] hosts: names a proxy on this machine forwards with (e.g. tailscale serve); still loopback only.
+        hosts = crm.config.ui.get("hosts") if isinstance(crm.config.ui, dict) else None
+        self.hosts = {str(h).strip().lower() for h in hosts if str(h).strip()} if isinstance(hosts, list) else set()
 
     @property
     def url(self) -> str:

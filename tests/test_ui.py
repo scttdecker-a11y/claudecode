@@ -76,7 +76,14 @@ def test_sign_in_with_the_printed_link_only(server):
     res, _ = request(server, "GET", f"/?token={TOKEN}", cookie=False)
     assert res.status == 303 and res.getheader("Location") == "/"
     cookie = res.getheader("Set-Cookie")
-    assert f"{server.cookie_name}={TOKEN}" in cookie and "HttpOnly" in cookie and "SameSite=Strict" in cookie
+    assert f"{server.cookie_name}={TOKEN}" in cookie and "HttpOnly" in cookie
+    # Lax, not Strict: a link from another page (a dashboard on claude.ai) must land signed in. Another site
+    # still cannot read data: that needs a JSON POST with the X-CRM-UI header (test below).
+    assert "SameSite=Lax" in cookie and "Strict" not in cookie
+    # Opening the app signed in sends the cookie again, so one set before a change to its settings is replaced.
+    res, _ = request(server, "GET", "/")
+    again = res.getheader("Set-Cookie") or ""
+    assert f"{server.cookie_name}={TOKEN}" in again and "HttpOnly" in again and "SameSite=Lax" in again
     res, body = request(server, "GET", "/")
     assert res.status == 200 and b'<script type="module" src="/static/main.js">' in body
     assert "script-src 'self'" in res.getheader("Content-Security-Policy")
@@ -255,6 +262,29 @@ def test_branding_comes_from_the_config(crm, seeded, tmp_path):
         assert len(srv.ui.brand_problems) == 2
         res, _ = request(srv, "GET", "/brand/logo")
         assert res.status == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_extra_host_names_come_from_crm_toml_only(crm, seeded):
+    # A proxy on this machine (tailscale serve) passes the browser's own Host header through.
+    crm.config.ui = {"hosts": ["CRM.Tailnet.example"]}
+    srv = UIServer(crm, "owner", port=0, token=TOKEN)
+    serve_in_thread(srv)
+    try:
+        res, _ = request(srv, "GET", "/", host="crm.tailnet.example")
+        assert res.status == 200
+        res, _ = request(srv, "GET", f"/?token={TOKEN}", cookie=False, host="crm.tailnet.example")
+        assert res.status == 303
+        res, payload = request(srv, "POST", "/api/boot", {}, host="crm.tailnet.example")
+        assert res.status == 200 and "brand" in payload
+        res, _ = request(srv, "GET", "/", host="crm.tailnet.example", cookie=False)
+        assert res.status == 401  # a listed name still needs the token
+        res, _ = request(srv, "GET", "/", host="crm.attacker.example")
+        assert res.status == 421
+        res, _ = request(srv, "GET", "/", host="other.tailnet.example")
+        assert res.status == 421
     finally:
         srv.shutdown()
         srv.server_close()

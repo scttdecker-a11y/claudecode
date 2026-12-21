@@ -4,5 +4,7 @@
 set -eu
 CRM_HOME="${CRM_HOME:-$HOME/openclaw-crm}"
 cd "$CRM_HOME"
-mkdir -p logs
-"$CRM_HOME/.venv/bin/crm" sync "$1" >> "logs/sync-$1.log" 2>&1
+LOG="${CRM_SYNC_LOG:-$CRM_HOME/logs/sync-$1.log}"   # CRM_SYNC_LOG: another log file, e.g. in OpenClaw's state
+mkdir -p "$(dirname "$LOG")"
+echo "--- $(date '+%Y-%m-%d %H:%M:%S %z') crm sync $1" >> "$LOG"
+"$CRM_HOME/.venv/bin/crm" sync "$1" >> "$LOG" 2>&1

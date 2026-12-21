@@ -49,6 +49,33 @@ tools = ["crm_search", "crm_get_org", "crm_get_person", "crm_due", "crm_paths", 
          "crm_log_outbound", "crm_set_relationship", "crm_set_opportunity"]
 zones = ["yours", "public"]
 
+# The standing agents. None gets crm_undo or crm_import; tests/test_callers.py checks these lists.
+# crm_review_queue lets crm-steward resolve and merge duplicates (never a do_not_contact person).
+[crm.callers.crm-steward]
+tools = ["crm_search", "crm_get_org", "crm_get_person", "crm_due", "crm_pipeline", "crm_dashboard_snapshot",
+         "crm_can_contact", "crm_paths", "crm_attribution",
+         "crm_upsert_org", "crm_upsert_person", "crm_set_relationship", "crm_review_queue", "crm_log_touch",
+         "crm_set_conflict"]
+zones = ["yours", "public"]
+
+[crm.callers.opportunity-finder]
+tools = ["crm_search", "crm_get_org", "crm_pipeline", "crm_paths", "crm_upsert_org", "crm_set_relationship",
+         "crm_set_opportunity"]
+zones = ["yours", "public"]
+
+[crm.callers.warm-path]
+tools = ["crm_search", "crm_get_org", "crm_get_person", "crm_paths", "crm_can_contact"]
+zones = ["yours", "public"]
+
+[crm.callers.relationship-upkeep]
+tools = ["crm_search", "crm_get_org", "crm_get_person", "crm_due", "crm_log_touch", "crm_set_relationship",
+         "crm_dashboard_snapshot"]
+zones = ["yours"]
+
+[crm.callers.outreach]
+tools = ["crm_search", "crm_get_person", "crm_can_contact", "crm_log_outbound"]
+zones = ["yours", "public"]
+
 # [crm.callers.diligence-agent]
 # tools = ["*"]
 # zones = ["yours", "public", "client"]
@@ -84,3 +111,4 @@ artifact = ""                               # its link; the scheduled refresh ta
 # muted = "#62626e"
 # line = "#e4e4e9"
 # heading_font = "Georgia, \"Times New Roman\", serif"
+# hosts = ["mac-mini.your-tailnet.ts.net"]   # names a proxy on this machine forwards with (tailscale serve)
