@@ -295,7 +295,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._text(HTTPStatus.MISDIRECTED_REQUEST, "Open the CRM at the address crm ui printed.")
         url = urlsplit(self.path)
         if url.path == "/":
-            cookie = {"Set-Cookie": f"{self.server.cookie_name}={self.server.token}; Path=/; HttpOnly; SameSite=Lax"}
+            # Max-Age (400 days, Chrome's cap): the sign-in survives a browser restart and each visit renews it.
+            cookie = {"Set-Cookie": f"{self.server.cookie_name}={self.server.token}; Path=/; Max-Age=34560000; "
+                                    "HttpOnly; SameSite=Lax"}
             token = (parse_qs(url.query).get("token") or [""])[0]
             if token and hmac.compare_digest(token, self.server.token):
                 return self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": "/", **cookie})
