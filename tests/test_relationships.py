@@ -242,3 +242,28 @@ def test_page_rows_agree_with_the_due_list(crm, tmp_path):
     doc = json.loads((tmp_path / "page.json").read_text())
     code = {m["label"]: m["value"] for m in doc["meta"] if m.get("type") == "code"}
     assert "def relationship_rows" in code["queries.relationship_rows"] and "def due_state" in code["queries.due_state"]
+
+
+def test_next_steps_whose_named_dates_have_passed(crm):
+    with crm.write("owner", "t") as tx:
+        ids = {}
+        for name, step, due in [
+            ("Alder Group", "Call Fri Dec 4", None),
+            ("Birch Partners", "Board meeting Jan 25-26", None),
+            ("Cedar Health", "Call Dec 4, then dinner Jan 8", None),
+            ("Dogwood Labs", "Send the recap", None),
+            ("Elm Capital", "Follow up on the Dec 4 call", "2027-01-15"),
+            ("Fir Systems", "Review March 15% growth plan", None),
+        ]:
+            ids[name] = core.upsert_org(tx, name=name, kind="company")["org_id"]
+            core.set_relationship(tx, ids[name], type="client", next_step=step, next_step_due=due)
+        pid = core.upsert_person(tx, full_name="Gale Moss", emails=["gale@alder.example"])["person_id"]
+        core.set_relationship(tx, person_id=pid, type="ceo", next_step="Lunch Nov 20")
+    d = queries.due(crm.conn, as_of="2026-12-31")
+    assert [s["name"] for s in d["next_steps_past"]] == ["Alder Group", "Gale Moss"]
+    past = {r["name"] for r in queries.org_rows(crm.conn, as_of="2026-12-31") if r["next_step_past"]}
+    assert past == {"Alder Group"}
+    assert [r["name"] for r in queries.person_rows(crm.conn, as_of="2026-12-31") if r["next_step_past"]] == ["Gale Moss"]
+    # The day itself is not past, and the next day is.
+    assert "Alder Group" not in [s["name"] for s in queries.due(crm.conn, as_of="2026-12-04")["next_steps_past"]]
+    assert "Birch Partners" in [s["name"] for s in queries.due(crm.conn, as_of="2027-01-27")["next_steps_past"]]

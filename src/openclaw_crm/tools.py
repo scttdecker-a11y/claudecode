@@ -146,7 +146,7 @@ def build_tools(crm: CRM) -> list[tuple[Callable, bool]]:
                 caller: str | None = None) -> dict:
         """Orgs and people past their touch cadence (days since last touch over cadence_days), grouped by
         relationship type with sponsors first; each org with its people most recently touched; plus next
-        steps due. Safe to snapshot: work emails only, no phones. as_of is YYYY-MM-DD (default today, Pacific)."""
+        steps due, upcoming, and past (the text names only dates gone by). Safe to snapshot: work emails only, no phones. as_of is YYYY-MM-DD (default today, Pacific)."""
         return read("crm_due", caller, queries.due, as_of=as_of, types=types, people_per_org=people_per_org)
 
     def crm_pipeline(relationship_type: str | None = None, caller: str | None = None) -> dict:

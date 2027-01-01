@@ -634,9 +634,20 @@ def due_state(days: int | None, cadence: int | None) -> tuple[bool, int | None]:
     return is_due, (days - cadence if is_due and days is not None else None)
 
 
+def next_step_past(next_step: str | None, next_step_due: str | None, as_of: date) -> bool:
+    """True when a next step is probably over: every date its text names has passed, and its due date, if any, has
+    too. A step that names no date is never past."""
+    if next_step_due and next_step_due >= as_of.isoformat():
+        return False
+    dates = timeutil.named_dates(next_step, as_of)
+    return bool(dates) and max(dates) < as_of
+
+
 def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None, people_per_org: int = 3,
         include_upcoming_days: int = 7, access: Access | None = None) -> dict:
     """Orgs and people past their cadence, grouped by relationship type with sponsors first, plus next steps due.
+
+    next_steps_past holds steps with no due date whose text names only dates that have passed: confirm or clear them.
 
     Due means days since the last touch exceed cadence_days, or no touch at all. Output carries
     work emails only and no phones, so it is safe to snapshot to the dashboard. People marked
@@ -646,7 +657,7 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
     org_last = last_touch_by_org(conn, access)
     person_last = last_touch_by_person(conn, access)
     groups: dict[str, dict[str, list]] = {t: {"orgs": [], "people": []} for t in REL_TYPE_ORDER}
-    next_steps, upcoming = [], []
+    next_steps, upcoming, past = [], [], []
     horizon = timeutil.add_days(as_of, include_upcoming_days).isoformat()
 
     def place(base: dict, kind: str, days, cadence, extra) -> None:
@@ -655,6 +666,8 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
                 next_steps.append(base)
             elif base["next_step_due"] <= horizon:
                 upcoming.append(base)
+        elif base["next_step_past"]:
+            past.append(base)
         is_due, overdue = due_state(days, cadence)
         if is_due:
             item = dict(base)
@@ -672,6 +685,7 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
                 "cadence_days": r["cadence_days"], "last_touch": _touch_date(lt["at_ts"]) if lt else None,
                 "last_touch_channel": lt["channel"] if lt else None, "days_since_last_touch": days,
                 "next_step": r["next_step"], "next_step_due": r["next_step_due"],
+                "next_step_past": next_step_past(r["next_step"], r["next_step_due"], as_of),
                 "conflict_flag": ref["conflict_flag"]}
         for key in ("conflict_note", "conflicts"):
             if key in ref:
@@ -690,6 +704,7 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
                 "last_touch": _touch_date(lt["at_ts"]) if lt else None,
                 "last_touch_channel": lt["channel"] if lt else None, "days_since_last_touch": days,
                 "next_step": r["next_step"], "next_step_due": r["next_step_due"],
+                "next_step_past": next_step_past(r["next_step"], r["next_step_due"], as_of),
                 "email": work_email(conn, r["person_id"]), "org": org_ref(conn, oid) if oid else None}
         place(base, "people", days, r["cadence_days"], lambda: {})
 
@@ -703,8 +718,9 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
         out.append({"type": t, "count": len(g["orgs"]) + len(g["people"]), "orgs": g["orgs"], "people": g["people"]})
     next_steps.sort(key=lambda i: i["next_step_due"])
     upcoming.sort(key=lambda i: i["next_step_due"])
+    past.sort(key=lambda i: i["name"] or "")
     return {"as_of": as_of.isoformat(), "total_due": sum(g["count"] for g in out), "groups": out,
-            "next_steps_due": next_steps, "next_steps_upcoming": upcoming}
+            "next_steps_due": next_steps, "next_steps_upcoming": upcoming, "next_steps_past": past}
 
 
 def relationship_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = None) -> list[dict]:
@@ -1105,6 +1121,7 @@ def org_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = No
             "category_label": r["category_label"] or r["category"], "type": r["type"], "tier": r["tier"],
             "stage": r["stage"], "cadence_days": r["cadence_days"], "next_step": r["next_step"],
             "next_step_due": r["next_step_due"], "conflict": bool(r["conflict"]),
+            "next_step_past": next_step_past(r["next_step"], r["next_step_due"], as_of),
             "last_touch": _touch_date(lt["at_ts"]) if lt else None, "last_channel": lt["channel"] if lt else None,
             "days_since": days, "recency": recency(days), "due": is_due, "overdue_by_days": overdue,
             "people": r["people"], "open_opportunities": r["open_opportunities"]}, r))
@@ -1141,6 +1158,7 @@ def person_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None =
             "email": r["email"], "org_id": org_id, "org": orgs.get(org_id), "tags": json.loads(r["tags"] or "[]"),
             "do_not_contact": bool(r["do_not_contact"]), "type": r["type"], "tier": r["tier"], "stage": r["stage"],
             "cadence_days": r["cadence_days"], "next_step": r["next_step"], "next_step_due": r["next_step_due"],
+            "next_step_past": next_step_past(r["next_step"], r["next_step_due"], as_of),
             "last_touch": _touch_date(lt["at_ts"]) if lt else None, "last_channel": lt["channel"] if lt else None,
             "days_since": days, "recency": recency(days), "due": is_due, "overdue_by_days": overdue}, r))
     return out

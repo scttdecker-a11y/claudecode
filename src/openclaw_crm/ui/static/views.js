@@ -36,7 +36,7 @@ function stepCell(row) {
   if (!row.next_step) return '';
   const late = row.next_step_due && row.next_step_due < today();
   return h('span', { class: 'ellipsis', title: row.next_step },
-    row.next_step, row.next_step_due ? h('span', { class: late ? 'due' : 'faint' }, ' · ' + fmtDate(row.next_step_due, true)) : null);
+    row.next_step_past ? h('span', { class: 'due' }, 'Past: ') : null, row.next_step, row.next_step_due ? h('span', { class: late ? 'due' : 'faint' }, ' · ' + fmtDate(row.next_step_due, true)) : null);
 }
 
 // ---------- a sortable, filterable table ----------
@@ -119,7 +119,10 @@ export async function home() {
     dueBody.append(h('div', { class: 'group-title' }, pill(g.type), h('span', null, `${g.count} due`)), list);
   }
 
-  const stepsBody = steps.length ? h('div', null, steps.slice(0, 12).map(stepItem)) : emptyState('No next steps', 'Set one on any relationship.');
+  const past = due.next_steps_past;
+  const stepsBody = steps.length || past.length ? h('div', null, steps.slice(0, 12).map(stepItem),
+    past.length ? h('div', { class: 'group-title' }, h('span', null, `${past.length} already past: confirm or clear`)) : null,
+    past.slice(0, 12).map(pastItem)) : emptyState('No next steps', 'Set one on any relationship.');
   const upcoming = d.activity.upcoming;
   const upcomingBody = upcoming.length ? h('div', null, upcoming.slice(0, 8).map((ev) => h('div', { class: 'row-item' },
     dateChip(ev.date, true), h('div', { class: 'row-main' },
@@ -133,7 +136,7 @@ export async function home() {
     kpis,
     h('div', { class: 'home-grid' },
       h('div', null, card('Due for a touch', dueBody, { count: due.total_due })),
-      h('div', null, card('Next steps', stepsBody, { count: steps.length }), card('Coming up', upcomingBody),
+      h('div', null, card('Next steps', stepsBody, { count: steps.length + past.length }), card('Coming up', upcomingBody),
         card('Recent activity', recentBody))));
   return { title: 'Today', node };
 }
@@ -175,6 +178,16 @@ function stepItem(s) {
     h('div', { class: 'row-side' }, btn('Done', () => act('crm_set_relationship', { ...target, clear: ['next_step', 'next_step_due'] }, 'Next step done'), { small: true, iconName: 'check' })));
 }
 
+// A step whose text names only dates that have passed; it has no due date to show.
+function pastItem(s) {
+  const target = s.org_id ? { org_id: s.org_id } : { person_id: s.person_id };
+  const link = s.org_id ? orgLink({ id: s.org_id, name: s.name }) : personLink({ id: s.person_id, name: s.name || s.email });
+  return h('div', { class: 'row-item' },
+    h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, h('span', { class: 'ellipsis', title: s.next_step }, s.next_step)),
+      h('div', { class: 'who' }, link)),
+    h('div', { class: 'row-side' }, btn('Clear', () => act('crm_set_relationship', { ...target, clear: ['next_step'] }, 'Next step cleared'), { small: true, iconName: 'check' })));
+}
+
 function whoLinks(ev) {
   const parts = [];
   (ev.orgs || []).forEach((o) => parts.push(orgLink(o)));
@@ -207,14 +220,18 @@ function eventRow(ev, { showWho = false, showOrg = false } = {}) {
 }
 
 // ---------- Companies ----------
-export const companyState = { q: '', type: '', tier: '', stage: '', category: '', dueOnly: false, sort: 'name', dir: 1, limit: 300 };
+export const companyState = { q: '', type: '', tier: '', stage: '', category: '', target: '', segment: '', dueOnly: false, sort: 'name', dir: 1, limit: 300 };
+const TARGET_TAG = 'target: '; // a tag 'target: <list>' puts a company on that target list
+const CHECK_TAG = 'conflict-check'; // look for an overlap before reaching out
+const targetLists = (r) => (r.tags || []).filter((t) => t.startsWith(TARGET_TAG)).map((t) => t.slice(TARGET_TAG.length));
 export async function companies() {
   const { rows } = await api('orgs');
   const st = companyState;
   const so = STAGE_ORDER();
   const cols = [
     { key: 'name', label: 'Company', cell: (r) => nameCell(r.name, r.domain || label(r.kind), true), sort: (r) => (r.name || '').toLowerCase() },
-    { key: 'type', label: 'Relationship', cell: (r) => h('span', { class: 'chips' }, pill(r.type), r.conflict ? h('span', { class: 'pill pill-conflict' }, 'Conflict') : null), sort: (r) => r.type || '~' },
+    { key: 'type', label: 'Relationship', cell: (r) => h('span', { class: 'chips' }, pill(r.type), r.conflict ? h('span', { class: 'pill pill-conflict' }, 'Conflict') : null,
+      (r.tags || []).includes(CHECK_TAG) ? h('span', { class: 'pill', title: 'Possible overlap: see the notes before reaching out' }, 'Check first') : null), sort: (r) => r.type || '~' },
     { key: 'tier', label: 'Tier', cell: (r) => tier(r.tier), sort: (r) => TIER_ORDER[r.tier] ?? 9 },
     { key: 'stage', label: 'Stage', cell: (r) => label(r.stage), sort: (r) => so[r.stage] ?? 99 },
     { key: 'last', label: 'Last touch', cell: lastTouchCell, sort: (r) => r.days_since ?? 1e9 },
@@ -225,19 +242,24 @@ export async function companies() {
   ];
   const types = [...new Set(rows.map((r) => r.type).filter(Boolean))];
   const groups = [...new Set(rows.map((r) => r.category_label).filter(Boolean))].sort();
+  const targets = [...new Set(rows.flatMap(targetLists))].sort();
+  const segments = [...new Set(rows.map((r) => r.segment).filter(Boolean))].sort();
   const holder = h('div');
   const count = h('span', { class: 'count' });
   function draw() {
     const q = st.q.trim().toLowerCase();
     const shown = rows.filter((r) => (!q || [r.name, r.domain, r.segment, r.hq, ...(r.tags || [])].some((v) => (v || '').toLowerCase().includes(q)))
       && (!st.type || (st.type === '-' ? !r.type : r.type === st.type)) && (!st.tier || r.tier === st.tier)
-      && (!st.stage || r.stage === st.stage) && (!st.category || r.category_label === st.category) && (!st.dueOnly || r.due));
+      && (!st.stage || r.stage === st.stage) && (!st.category || r.category_label === st.category)
+      && (!st.target || targetLists(r).includes(st.target)) && (!st.segment || r.segment === st.segment) && (!st.dueOnly || r.due));
     count.textContent = `${shown.length} of ${plural(rows.length, 'company', 'companies')}`;
     holder.replaceChildren(dataTable({ cols, st, rows: shown, href: (r) => '#/org/' + r.id, emptyText: 'Try clearing a filter.' }));
   }
   const dueToggle = h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: st.dueOnly, onchange: (e) => { st.dueOnly = e.target.checked; draw(); } }), 'Due only');
   const toolbar = h('div', { class: 'toolbar' },
     searchBox(st, 'Filter companies', draw),
+    targets.length ? filterSelect(st, 'target', targets.map((t) => [t, t]), 'All target lists', draw) : null,
+    segments.length ? filterSelect(st, 'segment', segments.map((g) => [g, g]), 'Any segment', draw) : null,
     filterSelect(st, 'type', [...ORG_TYPES().filter((t) => types.includes(t)), ['-', 'Not tracked']], 'All relationships', draw),
     filterSelect(st, 'tier', E().tiers.map((t) => [t, 'Tier ' + t]), 'Any tier', draw),
     filterSelect(st, 'stage', E().stages, 'Any stage', draw),
