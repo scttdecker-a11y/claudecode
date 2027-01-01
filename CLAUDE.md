@@ -1,7 +1,7 @@
 # OpenClaw CRM: notes for Claude Code
 
 An agent-first CRM module that runs wherever OpenClaw runs (the Mac mini, then a second host). SQLite, MCP tools,
-sync jobs. No UI. Read README.md for the design; this file is the working rules.
+sync jobs, and a local web app (`crm ui`). Read README.md for the design; this file is the working rules.
 
 ## This repository is public
 

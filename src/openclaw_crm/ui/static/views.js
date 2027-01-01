@@ -36,7 +36,7 @@ function stepCell(row) {
   if (!row.next_step) return '';
   const late = row.next_step_due && row.next_step_due < today();
   return h('span', { class: 'ellipsis', title: row.next_step },
-    row.next_step, row.next_step_due ? h('span', { class: late ? 'due' : 'faint' }, ' · ' + fmtDate(row.next_step_due, true)) : null);
+    row.next_step_past ? h('span', { class: 'due' }, 'Past: ') : null, row.next_step, row.next_step_due ? h('span', { class: late ? 'due' : 'faint' }, ' · ' + fmtDate(row.next_step_due, true)) : null);
 }
 
 // ---------- a sortable, filterable table ----------
@@ -119,7 +119,10 @@ export async function home() {
     dueBody.append(h('div', { class: 'group-title' }, pill(g.type), h('span', null, `${g.count} due`)), list);
   }
 
-  const stepsBody = steps.length ? h('div', null, steps.slice(0, 12).map(stepItem)) : emptyState('No next steps', 'Set one on any relationship.');
+  const past = due.next_steps_past;
+  const stepsBody = steps.length || past.length ? h('div', null, steps.slice(0, 12).map(stepItem),
+    past.length ? h('div', { class: 'group-title' }, h('span', null, `${past.length} already past: confirm or clear`)) : null,
+    past.slice(0, 12).map(pastItem)) : emptyState('No next steps', 'Set one on any relationship.');
   const upcoming = d.activity.upcoming;
   const upcomingBody = upcoming.length ? h('div', null, upcoming.slice(0, 8).map((ev) => h('div', { class: 'row-item' },
     dateChip(ev.date, true), h('div', { class: 'row-main' },
@@ -133,7 +136,7 @@ export async function home() {
     kpis,
     h('div', { class: 'home-grid' },
       h('div', null, card('Due for a touch', dueBody, { count: due.total_due })),
-      h('div', null, card('Next steps', stepsBody, { count: steps.length }), card('Coming up', upcomingBody),
+      h('div', null, card('Next steps', stepsBody, { count: steps.length + past.length }), card('Coming up', upcomingBody),
         card('Recent activity', recentBody))));
   return { title: 'Today', node };
 }
@@ -173,6 +176,16 @@ function stepItem(s) {
     h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, h('span', { class: 'ellipsis', title: s.next_step }, s.next_step)),
       h('div', { class: 'who' }, link, s.late ? h('span', { class: 'due' }, ' · ', s.next_step_due < today() ? 'overdue' : 'today') : null)),
     h('div', { class: 'row-side' }, btn('Done', () => act('crm_set_relationship', { ...target, clear: ['next_step', 'next_step_due'] }, 'Next step done'), { small: true, iconName: 'check' })));
+}
+
+// A step whose text names only dates that have passed; it has no due date to show.
+function pastItem(s) {
+  const target = s.org_id ? { org_id: s.org_id } : { person_id: s.person_id };
+  const link = s.org_id ? orgLink({ id: s.org_id, name: s.name }) : personLink({ id: s.person_id, name: s.name || s.email });
+  return h('div', { class: 'row-item' },
+    h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, h('span', { class: 'ellipsis', title: s.next_step }, s.next_step)),
+      h('div', { class: 'who' }, link)),
+    h('div', { class: 'row-side' }, btn('Clear', () => act('crm_set_relationship', { ...target, clear: ['next_step'] }, 'Next step cleared'), { small: true, iconName: 'check' })));
 }
 
 function whoLinks(ev) {
