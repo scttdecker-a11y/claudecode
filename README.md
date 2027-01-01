@@ -281,8 +281,11 @@ there, set `[page] artifact`, and paste the prompt in [deploy/page-refresh-task.
 a link to open it. It is laid out like the familiar sales CRMs:
 
 - **Today:** who is past their touch cadence (sponsors first, with who to reach at each firm), next steps
-  with a Done button, meetings coming up, recent activity, open opportunities and the review count.
-- **Companies and People:** sortable tables with filters (relationship, tier, stage, group, recency, due only).
+  with a Done button (and steps whose dates have passed, to confirm or clear),
+  meetings coming up, recent activity, open opportunities and the review count.
+- **Companies and People:** sortable tables with filters (relationship, tier, stage, group, recency, due only;
+  for companies also segment and target list, from tags such as `target: <list>`). A company tagged
+  `conflict-check` shows "Check first".
 - **Record pages:** a stage path across the top; the relationship's properties (type, tier, stage,
   cadence, next step, audience, notes) edited in place; details; a composer to log a call, meeting,
   email or text; the timeline; opportunities; ties to other firms; people; warm paths; conflicts; and,

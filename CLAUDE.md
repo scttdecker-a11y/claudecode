@@ -59,7 +59,8 @@ PYTHONPATH=src python3 -m openclaw_crm --db /tmp/x.db stats
 
 - Provider functions for Gmail (mail and drafts), Calendar, Fireflies and QuickBooks: they belong in OpenClaw, which
   already holds the credentials (see docs/SYNC_FORMATS.md for the record shapes).
-- The `ie.db` column names are guessed; confirm with `crm openclaw-describe` on the Mac mini.
-- Registering the tools on openclaw-ie, the launchd agents, the dashboard/brief cutover, and the caller
-  registry entries for the 2027 agents (crm.toml, on the host).
-- The page's daily refresh task (deploy/page-refresh-task.md) on the Mac mini, once the CRM is installed there.
+- The dashboard/brief cutover.
+- The page's daily refresh task (deploy/page-refresh-task.md) on the Mac mini.
+
+On the Mac mini the tools run as their own `crm serve` server (not on openclaw-ie), and launchd runs `crm ui` and
+the nightly `openclaw` sync. The code's `ie.db` column names are guesses; the host's crm.toml overrides the ones that differ.
