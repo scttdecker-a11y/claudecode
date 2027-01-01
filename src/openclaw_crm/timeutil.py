@@ -91,5 +91,29 @@ def quarter_label(ts: int) -> str:
     return f"{d.year}-Q{(d.month - 1) // 3 + 1}"
 
 
+_MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                                       "Nov", "Dec"), 1)}
+_NAMED_DATE = re.compile(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})"
+                         r"(?:\s*[-\u2013]\s*(\d{1,2}))?(?:,?\s+(\d{4}))?(?![\w%])")
+
+
+def named_dates(text: str | None, near: date) -> list[date]:
+    """The dates a note names, such as "Fri Dec 4" or "Jan 25-26" (its last day).
+
+    Without a year, the year that puts the date closest to near is used. Impossible dates are left out."""
+    out = []
+    for month, first, last, year in _NAMED_DATE.findall(text or ""):
+        years = [int(year)] if year else [near.year - 1, near.year, near.year + 1]
+        found = []
+        for y in years:
+            try:
+                found.append(date(y, _MONTHS[month], int(last or first)))
+            except ValueError:
+                continue
+        if found:
+            out.append(min(found, key=lambda d: abs((d - near).days)))
+    return out
+
+
 def add_days(d: date, n: int) -> date:
     return d + timedelta(days=n)
