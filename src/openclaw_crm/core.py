@@ -755,7 +755,8 @@ def _relationship_row(tx: Tx, *, org_id: int | None = None, person_id: int | Non
 
 def set_relationship(tx: Tx, org_id=None, *, person_id=None, type: str | None = None, tier: str | None = None,
                      stage: str | None = None, cadence_days: int | None = None, next_step: str | None = None,
-                     next_step_due: str | None = None, owner_org_id=None, audience: str | None = None,
+                     next_step_due: str | None = None, put_off_until: str | None = None, owner_org_id=None,
+                     audience: str | None = None,
                      referred_by_person_id=None, conflict_flag: bool | None = None,
                      conflict_note: str | None = None, qb_customer_ids: list[str] | None = None,
                      notes: str | None = None, cause_touch_id=None, clear: Iterable[str] = (),
@@ -786,6 +787,10 @@ def set_relationship(tx: Tx, org_id=None, *, person_id=None, type: str | None = 
             raise Invalid("cadence_days must be positive; use clear=['cadence_days'] for none")
     if next_step_due is not None:
         next_step_due = timeutil.parse_date(next_step_due).isoformat()
+    if put_off_until is not None:
+        put_off_until = timeutil.parse_date(put_off_until).isoformat()
+        if put_off_until <= timeutil.today().isoformat():
+            raise Invalid("put_off_until must be after today; use clear=['put_off_until'] to bring it back")
     owner = None
     if owner_org_id is not None:
         owner = canonical_org(tx, owner_org_id)
@@ -812,7 +817,8 @@ def set_relationship(tx: Tx, org_id=None, *, person_id=None, type: str | None = 
             "org_id": oid, "person_id": pid, "type": type, "tier": tier, "stage": stage,
             "cadence_days": cadence_days if cadence_days is not None or "cadence_days" in clear
             else default_cadence(tx, type, tier),
-            "next_step": next_step, "next_step_due": next_step_due, "owner_org_id": owner,
+            "next_step": next_step, "next_step_due": next_step_due, "put_off_until": put_off_until,
+            "owner_org_id": owner,
             "audience": audience or default_audience(type, person=pid is not None),
             "referred_by_person_id": referrer,
             "qb_customer_ids": _uniq(str(q) for q in (qb_customer_ids or [])), "notes": notes,
@@ -827,7 +833,8 @@ def set_relationship(tx: Tx, org_id=None, *, person_id=None, type: str | None = 
 
     updates: dict = {}
     for k, value in (("type", type), ("tier", tier), ("stage", stage), ("cadence_days", cadence_days),
-                     ("next_step", next_step), ("next_step_due", next_step_due), ("owner_org_id", owner),
+                     ("next_step", next_step), ("next_step_due", next_step_due),
+                     ("put_off_until", put_off_until), ("owner_org_id", owner),
                      ("audience", audience), ("referred_by_person_id", referrer), ("notes", notes)):
         if value is not None:
             updates[k] = value
@@ -842,8 +849,8 @@ def set_relationship(tx: Tx, org_id=None, *, person_id=None, type: str | None = 
     for field in clear:
         if field == "qb_customer_ids":
             updates[field] = []
-        elif field in ("tier", "stage", "cadence_days", "next_step", "next_step_due", "owner_org_id", "notes",
-                       "audience", "referred_by_person_id"):
+        elif field in ("tier", "stage", "cadence_days", "next_step", "next_step_due", "put_off_until", "owner_org_id",
+                       "notes", "audience", "referred_by_person_id"):
             updates[field] = None
         elif field in ("conflict_flag", "conflict_note") and oid is not None:
             upsert_org(tx, org_id=oid, clear=[field], source=source, source_ref=source_ref)

@@ -145,6 +145,11 @@ function dayNumber(iso) {
 }
 export function today() { return state.boot ? state.boot.today : new Date().toISOString().slice(0, 10); }
 export function daysBetween(a, b) { return dayNumber(b) - dayNumber(a); }
+export function addDays(iso, n) {
+  const d = new Date(iso + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
 export function ago(iso) {
   if (!iso) return 'Never';
   const n = daysBetween(iso, today());

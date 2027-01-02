@@ -276,11 +276,13 @@ def _relationship_view(conn, rel: dict | None, lt: dict | None, as_of: date) -> 
         return None
     days = timeutil.days_since(lt["at_ts"], as_of) if lt else None
     cadence = rel["cadence_days"]
+    put_off = is_put_off(rel["put_off_until"], as_of)
     out = {
         "id": rel["id"], "type": rel["type"], "tier": rel["tier"], "stage": rel["stage"], "cadence_days": cadence,
         "audience": rel["audience"], "next_step": rel["next_step"], "next_step_due": rel["next_step_due"],
         "notes": rel["notes"], "days_since_last_touch": days,
-        "due": bool(cadence) and (days is None or days > cadence),
+        "put_off_until": rel["put_off_until"], "put_off": put_off,
+        "due": due_state(days, cadence, put_off)[0],
     }
     if rel["org_id"] is not None:
         out["owner"] = org_ref(conn, rel["owner_org_id"])
@@ -628,9 +630,14 @@ def _person_relationship_rows(conn, access: Access | None, extra_where: str = "1
                         f"AND {extra_where} ORDER BY p.full_name COLLATE NOCASE", (*zp, *params)).fetchall()
 
 
-def due_state(days: int | None, cadence: int | None) -> tuple[bool, int | None]:
-    """Whether a relationship is due (past its cadence, or never touched) and by how many days."""
-    is_due = bool(cadence) and (days is None or days > cadence)
+def is_put_off(put_off_until: str | None, as_of: date) -> bool:
+    """Whether the owner put a relationship off until a date still ahead; on the date itself it is back."""
+    return bool(put_off_until) and put_off_until > as_of.isoformat()
+
+
+def due_state(days: int | None, cadence: int | None, put_off: bool) -> tuple[bool, int | None]:
+    """Whether a relationship is due (past its cadence, or never touched, and not put off) and by how many days."""
+    is_due = not put_off and bool(cadence) and (days is None or days > cadence)
     return is_due, (days - cadence if is_due and days is not None else None)
 
 
@@ -649,7 +656,8 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
 
     next_steps_past holds steps with no due date whose text names only dates that have passed: confirm or clear them.
 
-    Due means days since the last touch exceed cadence_days, or no touch at all. Output carries
+    Due means days since the last touch exceed cadence_days, or no touch at all. put_off holds the ones the
+    owner put off until a later date, soonest back first; they are not due before it. Output carries
     work emails only and no phones, so it is safe to snapshot to the dashboard. People marked
     do_not_contact are left out.
     """
@@ -657,7 +665,7 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
     org_last = last_touch_by_org(conn, access)
     person_last = last_touch_by_person(conn, access)
     groups: dict[str, dict[str, list]] = {t: {"orgs": [], "people": []} for t in REL_TYPE_ORDER}
-    next_steps, upcoming, past = [], [], []
+    next_steps, upcoming, past, put_off = [], [], [], []
     horizon = timeutil.add_days(as_of, include_upcoming_days).isoformat()
 
     def place(base: dict, kind: str, days, cadence, extra) -> None:
@@ -668,7 +676,10 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
                 upcoming.append(base)
         elif base["next_step_past"]:
             past.append(base)
-        is_due, overdue = due_state(days, cadence)
+        off = is_put_off(base["put_off_until"], as_of)
+        if off:
+            put_off.append(base)
+        is_due, overdue = due_state(days, cadence, off)
         if is_due:
             item = dict(base)
             item["overdue_by_days"] = overdue
@@ -686,7 +697,7 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
                 "last_touch_channel": lt["channel"] if lt else None, "days_since_last_touch": days,
                 "next_step": r["next_step"], "next_step_due": r["next_step_due"],
                 "next_step_past": next_step_past(r["next_step"], r["next_step_due"], as_of),
-                "conflict_flag": ref["conflict_flag"]}
+                "put_off_until": r["put_off_until"], "conflict_flag": ref["conflict_flag"]}
         for key in ("conflict_note", "conflicts"):
             if key in ref:
                 base[key] = ref[key]
@@ -705,6 +716,7 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
                 "last_touch_channel": lt["channel"] if lt else None, "days_since_last_touch": days,
                 "next_step": r["next_step"], "next_step_due": r["next_step_due"],
                 "next_step_past": next_step_past(r["next_step"], r["next_step_due"], as_of),
+                "put_off_until": r["put_off_until"],
                 "email": work_email(conn, r["person_id"]), "org": org_ref(conn, oid) if oid else None}
         place(base, "people", days, r["cadence_days"], lambda: {})
 
@@ -719,8 +731,10 @@ def due(conn: sqlite3.Connection, *, as_of=None, types: list[str] | None = None,
     next_steps.sort(key=lambda i: i["next_step_due"])
     upcoming.sort(key=lambda i: i["next_step_due"])
     past.sort(key=lambda i: i["name"] or "")
+    put_off.sort(key=lambda i: (i["put_off_until"], i["name"] or ""))
     return {"as_of": as_of.isoformat(), "total_due": sum(g["count"] for g in out), "groups": out,
-            "next_steps_due": next_steps, "next_steps_upcoming": upcoming, "next_steps_past": past}
+            "next_steps_due": next_steps, "next_steps_upcoming": upcoming, "next_steps_past": past,
+            "put_off": put_off}
 
 
 def relationship_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = None) -> list[dict]:
@@ -734,7 +748,7 @@ def relationship_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | 
 
     def row(key: str, record: str, name, org, r, lt, conflict: bool) -> dict:
         days = timeutil.days_since(lt["at_ts"], as_of) if lt else None
-        is_due, overdue = due_state(days, r["cadence_days"])
+        is_due, overdue = due_state(days, r["cadence_days"], is_put_off(r["put_off_until"], as_of))
         return {"key": key, "record": record, "name": name or "", "org": org or "", "type": r["type"],
                 "tier": r["tier"] or "", "stage": r["stage"] or "",
                 "status": "dormant" if r["stage"] == "dormant" else "active", "cadence_days": r["cadence_days"],
@@ -1100,7 +1114,7 @@ def org_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = No
     zp, zpp = zone_sql("p", access)
     zx, zxp = zone_sql("x", access)
     sql = (f"SELECT o.id, o.name, o.kind, o.segment, o.hq, o.tags, o.category, o.zone, o.zone_org_id, "
-           f"c.label AS category_label, r.type, r.tier, r.stage, r.cadence_days, r.next_step, r.next_step_due, "
+           f"c.label AS category_label, r.type, r.tier, r.stage, r.cadence_days, r.next_step, r.next_step_due, r.put_off_until, "
            f"{conflict_sql('o', as_of)} AS conflict, "
            f"(SELECT domain FROM crm_org_domains d WHERE d.org_id = o.id ORDER BY d.id LIMIT 1) AS domain, "
            f"(SELECT COUNT(DISTINCT a.person_id) FROM crm_affiliations a JOIN crm_people p ON p.id = a.person_id "
@@ -1114,7 +1128,8 @@ def org_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None = No
     for r in conn.execute(sql, (*zpp, *zxp, *zop)):
         lt = last.get(r["id"])
         days = timeutil.days_since(lt["at_ts"], as_of) if lt else None
-        is_due, overdue = due_state(days, r["cadence_days"]) if r["type"] else (False, None)
+        is_due, overdue = (due_state(days, r["cadence_days"], is_put_off(r["put_off_until"], as_of))
+                           if r["type"] else (False, None))
         out.append(_zone_keys({
             "id": r["id"], "name": r["name"], "kind": r["kind"], "domain": r["domain"], "segment": r["segment"],
             "hq": r["hq"], "tags": json.loads(r["tags"] or "[]"), "category": r["category"],
@@ -1138,7 +1153,7 @@ def person_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None =
         f"SELECT o.id, o.name FROM crm_orgs o WHERE o.merged_into_id IS NULL AND {zo}", zop)}
     zp, zpp = zone_sql("p", access)
     sql = (f"SELECT p.id, p.full_name, p.title, p.do_not_contact, p.tags, p.zone, p.zone_org_id, "
-           f"r.type, r.tier, r.stage, r.cadence_days, r.next_step, r.next_step_due, "
+           f"r.type, r.tier, r.stage, r.cadence_days, r.next_step, r.next_step_due, r.put_off_until, "
            f"(SELECT email FROM crm_person_emails e WHERE e.person_id = p.id ORDER BY e.kind = 'work' DESC, e.id "
            f" LIMIT 1) AS email, "
            f"(SELECT a.org_id FROM crm_affiliations a WHERE a.person_id = p.id AND a.end_date IS NULL "
@@ -1151,7 +1166,8 @@ def person_rows(conn: sqlite3.Connection, *, as_of=None, access: Access | None =
     for r in conn.execute(sql, zpp):
         lt = last.get(r["id"])
         days = timeutil.days_since(lt["at_ts"], as_of) if lt else None
-        is_due, overdue = due_state(days, r["cadence_days"]) if r["type"] else (False, None)
+        is_due, overdue = (due_state(days, r["cadence_days"], is_put_off(r["put_off_until"], as_of))
+                           if r["type"] else (False, None))
         org_id = r["org_id"] if r["org_id"] in orgs else None
         out.append(_zone_keys({
             "id": r["id"], "name": r["full_name"], "title": r["title"], "role": r["role"] if org_id else None,

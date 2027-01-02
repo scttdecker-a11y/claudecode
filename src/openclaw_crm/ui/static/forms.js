@@ -1,5 +1,5 @@
 // The app's dialogs: log a touch, new company, new person, new opportunity, add a conflict.
-import { act, api, avatar, field, h, icon, label, modal, select, state, toast, today, typeahead, undoBatches } from './core.js';
+import { act, addDays, api, avatar, field, fmtDate, h, icon, label, modal, select, state, toast, today, typeahead, undoBatches } from './core.js';
 
 function enums() { return state.boot.enums; }
 function go(hash) { if (location.hash === hash) state.refresh && state.refresh(); else location.hash = hash; }
@@ -48,6 +48,25 @@ export function logTouch({ org = null, people = [], person = null } = {}) {
     if (orgVal) args.org_id = orgVal.id;
     await act('crm_log_touch', args, `${label(channel)} logged`);
   } });
+}
+
+// Keep a due firm or person off the Today list until a date. No touch is logged.
+function addMonths(iso, n) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const last = new Date(Date.UTC(y, m + n, 0)).getUTCDate();  // Jan 31 plus a month is the end of February
+  return new Date(Date.UTC(y, m - 1 + n, Math.min(d, last))).toISOString().slice(0, 10);
+}
+export function putOff(target, name) {
+  const choices = [['1 month', addMonths(today(), 1)], ['3 months', addMonths(today(), 3)]];
+  const date = h('input', { class: 'input', type: 'date', value: choices[0][1], min: addDays(today(), 1), required: true,
+    oninput: () => mark() });
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'For how long' }, choices.map(([text, iso]) =>
+    h('button', { type: 'button', dataset: { iso }, onclick: () => { date.value = iso; mark(); } }, text)));
+  const mark = () => seg.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.iso === date.value)));
+  mark();
+  modal(`Not now: ${name}`, h('div', { class: 'stack' }, seg, field('Back on the list on', date)), {
+    submit: 'Put off', onSubmit: () => act('crm_set_relationship', { ...target, put_off_until: date.value },
+      `${name} put off until ${fmtDate(date.value, true)}`) });
 }
 
 export function newCompany() {

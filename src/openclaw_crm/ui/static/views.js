@@ -1,6 +1,6 @@
 // The pages. Each view is async, fetches what it shows, and returns { title, crumbs, node, flush }.
 import {
-  $$, act, ago, api, avatar, card, daysBetween, dot, dueText, emptyState, fmtDate, fmtLong, fmtMonth, fmtTime, h,
+  $$, act, addDays, ago, api, avatar, card, daysBetween, dot, dueText, emptyState, fmtDate, fmtLong, fmtMonth, fmtTime, h,
   icon, label, money, orgLink, personLink, pill, plural, select, shortAgo, state, tier, toast, today,
 } from './core.js';
 import * as F from './forms.js';
@@ -19,11 +19,6 @@ export function pageHead(title, sub, ...actions) {
 export function btn(text, onclick, { primary = false, small = false, iconName = null, ghost = false, title = null } = {}) {
   return h('button', { type: 'button', title, class: `btn${primary ? ' btn-primary' : ''}${small ? ' btn-sm' : ''}${ghost ? ' btn-ghost' : ''}`, onclick },
     iconName ? icon(iconName, 14) : null, text);
-}
-function addDays(iso, n) {
-  const d = new Date(iso + 'T00:00:00Z');
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
 }
 function lastTouchCell(row) {
   return h('span', { class: 'nowrap', title: row.last_touch ? fmtDate(row.last_touch) : 'No touch recorded' },
@@ -118,6 +113,9 @@ export async function home() {
     drawItems(5);
     dueBody.append(h('div', { class: 'group-title' }, pill(g.type), h('span', null, `${g.count} due`)), list);
   }
+  if (due.put_off.length) {
+    dueBody.append(h('div', { class: 'group-title' }, h('span', null, `${due.put_off.length} put off`)), ...due.put_off.map(putOffItem));
+  }
 
   const past = due.next_steps_past;
   const stepsBody = steps.length || past.length ? h('div', null, steps.slice(0, 12).map(stepItem),
@@ -141,6 +139,14 @@ export async function home() {
   return { title: 'Today', node };
 }
 
+// Opens a blank message in the owner's own mail app; the CRM sends and drafts nothing. The due list already
+// leaves out people marked do not contact, and its emails are work addresses only.
+function emailLink(p) {
+  if (!p.name || !p.email) return null;
+  return h('a', { class: 'mail-link', href: 'mailto:' + encodeURIComponent(p.email).replace('%40', '@'),
+    title: 'Email ' + p.email, 'aria-label': 'Email ' + p.name }, icon('email', 14));
+}
+
 function dueItem(it) {
   const isOrg = it.kind === 'org';
   const link = isOrg ? orgLink({ id: it.org_id, name: it.name }) : personLink({ id: it.person_id, name: it.name || it.email });
@@ -150,16 +156,28 @@ function dueItem(it) {
     it.last_touch_channel && it.last_touch_channel !== 'other' ? h('span', null, 'last: ' + label(it.last_touch_channel)) : null,
     !isOrg && it.org ? h('span', null, 'at ', orgLink(it.org)) : null);
   if (isOrg && it.people && it.people.length) {
-    meta.append(h('span', { class: 'who' }, 'reach ', it.people.map((p, i) => [i ? ', ' : '', personLink(p)])));
+    meta.append(h('span', { class: 'who' }, 'reach ', it.people.map((p, i) => [i ? ', ' : '', personLink(p), emailLink(p)])));
   }
   if (it.next_step) meta.append(h('span', null, icon('flag', 12), ' ', it.next_step));
   const logBtn = btn('Log touch', () => F.logTouch(isOrg
     ? { org: { id: it.org_id, name: it.name }, people: it.people || [] }
     : { person: { id: it.person_id, name: it.name || it.email }, org: null }), { small: true });
+  const notNow = btn('Not now', () => F.putOff(isOrg ? { org_id: it.org_id } : { person_id: it.person_id }, it.name || it.email),
+    { small: true, ghost: true, title: 'Put off until a later date' });
   return h('div', { class: 'row-item' }, avatar(it.name || it.email, { square: isOrg }),
-    h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, link, tier(it.tier),
+    h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, link, isOrg ? null : emailLink(it), tier(it.tier),
       it.conflict_flag ? h('span', { class: 'pill pill-conflict' }, 'Conflict') : null), meta),
-    h('div', { class: 'row-side' }, logBtn));
+    h('div', { class: 'row-side' }, notNow, logBtn));
+}
+
+function putOffItem(it) {
+  const target = it.org_id ? { org_id: it.org_id } : { person_id: it.person_id };
+  const name = it.name || it.email;
+  return h('div', { class: 'row-item' }, avatar(name, { square: !!it.org_id }),
+    h('div', { class: 'row-main' },
+      h('div', { class: 'row-title' }, it.org_id ? orgLink({ id: it.org_id, name }) : personLink({ id: it.person_id, name }), tier(it.tier)),
+      h('div', { class: 'row-meta' }, `until ${fmtDate(it.put_off_until, true)}`)),
+    h('div', { class: 'row-side' }, btn('Bring back', () => act('crm_set_relationship', { ...target, clear: ['put_off_until'] }, `${name} is no longer put off`), { small: true, iconName: 'undo' })));
 }
 
 function dateChip(iso, future = false) {
@@ -328,6 +346,8 @@ function relationshipCard(rel, target, types) {
   if (rel.due) {
     status = rel.days_since_last_touch == null ? h('span', { class: 'due never' }, icon('clock', 13), 'Never touched')
       : h('span', { class: 'due' }, icon('clock', 13), `Due: ${rel.overdue_by_days}d past its ${rel.cadence_days}-day cadence`);
+  } else if (rel.put_off) {
+    status = h('span', { class: 'muted' }, 'Put off until ' + fmtDate(rel.put_off_until, true));
   } else if (rel.cadence_days && rel.days_since_last_touch != null) {
     status = h('span', { class: 'ok' }, icon('check', 13), ' On track · next touch by ' + fmtDate(addDays(today(), rel.cadence_days - rel.days_since_last_touch), true));
   } else {
