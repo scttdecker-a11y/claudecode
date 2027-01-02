@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from openclaw_crm import CRM, core
-from openclaw_crm.db import Invalid
+from openclaw_crm.db import SCHEMA_VERSION, Invalid
 
 DATA = Path(__file__).parent / "data"
 
@@ -33,7 +33,7 @@ def test_a_version_2_database_is_migrated_in_place(config):
 
     crm = CRM(config)
     try:
-        assert crm.conn.execute("SELECT value FROM crm_meta WHERE key = 'schema_version'").fetchone()[0] == "3"
+        assert crm.conn.execute("SELECT value FROM crm_meta WHERE key = 'schema_version'").fetchone()[0] == SCHEMA_VERSION
         assert [r["kind"] for r in crm.conn.execute("SELECT kind FROM crm_org_links")] == ["owns"]
         with crm.write("owner", "test") as tx:
             core.upsert_org(tx, org_id=1, category=None)

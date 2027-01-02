@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS crm_relationships (
     cadence_days     INTEGER CHECK (cadence_days IS NULL OR cadence_days > 0),
     next_step        TEXT,
     next_step_due    TEXT,                          -- YYYY-MM-DD
+    put_off_until    TEXT,                          -- YYYY-MM-DD: not due for a touch before this date
     owner_org_id     INTEGER REFERENCES crm_orgs(id), -- the PE owner, for companies
     audience         TEXT CHECK (audience IS NULL OR audience IN ('board', 'sponsor', 'ceo', 'network')),
     referred_by_person_id INTEGER REFERENCES crm_people(id),

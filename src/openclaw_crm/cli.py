@@ -137,8 +137,8 @@ def export_page(crm: CRM, out: str, as_of: str | None = None) -> dict:
     as_of_day = (timeutil.parse_date(as_of) if as_of else timeutil.today()).isoformat()
     rels = queries.relationship_rows(crm.conn, as_of=as_of_day)
     rel_doc = {"rows": rels, "meta": _page_meta(
-        as_of_day, "due: days since the last touch over cadence_days, or never touched",
-        (queries.relationship_rows, queries.due_state))}
+        as_of_day, "due: days since the last touch over cadence_days, or never touched, and not put off",
+        (queries.relationship_rows, queries.due_state, queries.is_put_off))}
     path = Path(out).expanduser()
     if path.suffix.lower() == ".json":
         path.write_text(json.dumps(rel_doc, ensure_ascii=False, indent=1), encoding="utf-8")

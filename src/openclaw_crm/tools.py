@@ -146,7 +146,8 @@ def build_tools(crm: CRM) -> list[tuple[Callable, bool]]:
                 caller: str | None = None) -> dict:
         """Orgs and people past their touch cadence (days since last touch over cadence_days), grouped by
         relationship type with sponsors first; each org with its people most recently touched; plus next
-        steps due, upcoming, and past (the text names only dates gone by). Safe to snapshot: work emails only, no phones. as_of is YYYY-MM-DD (default today, Pacific)."""
+        steps due, upcoming, and past (the text names only dates gone by); plus put_off, the ones the owner
+        put off until a later date (not due before it: leave them be). Safe to snapshot: work emails only, no phones. as_of is YYYY-MM-DD (default today, Pacific)."""
         return read("crm_due", caller, queries.due, as_of=as_of, types=types, people_per_org=people_per_org)
 
     def crm_pipeline(relationship_type: str | None = None, caller: str | None = None) -> dict:
@@ -302,6 +303,7 @@ def build_tools(crm: CRM) -> list[tuple[Callable, bool]]:
                              person_email: str | None = None, type: str | None = None, tier: str | None = None,
                              stage: str | None = None, cadence_days: int | None = None,
                              next_step: str | None = None, next_step_due: str | None = None,
+                             put_off_until: str | None = None,
                              owner_org_id: int | None = None, owner_org_name: str | None = None,
                              audience: str | None = None, referred_by_person_id: int | None = None,
                              referred_by_email: str | None = None, conflict_flag: bool | None = None,
@@ -313,10 +315,12 @@ def build_tools(crm: CRM) -> list[tuple[Callable, bool]]:
         type: sponsor, client, portfolio, prospect, relationship, vendor, channel; for people also ceo,
         recruiter, advisor, referral. tier (A, B, C, Pass), stage (target, contacted, meeting, proposal,
         engaged, dormant; each change is logged with cause_touch_id, the touch that moved it), cadence_days,
-        next_step and next_step_due (YYYY-MM-DD), PE owner, audience (board, sponsor, ceo, network),
+        next_step and next_step_due (YYYY-MM-DD), put_off_until (YYYY-MM-DD, after today: keeps it off the due
+        list until then, without logging a touch), PE owner, audience (board, sponsor, ceo, network),
         referred_by, conflict flag and note, QuickBooks customer IDs. Creating one needs a type; cadence
         defaults by type (sponsor 14, client 60, relationship 90, prospect none until tier A or B, then 90).
-        clear lists fields to empty, e.g. ['next_step', 'next_step_due'] once a step is done."""
+        clear lists fields to empty, e.g. ['next_step', 'next_step_due'] once a step is done,
+        or ['put_off_until'] to bring a put-off one back."""
         caller, access = who(caller, "crm_set_relationship", required=True)
         with crm.write(caller, "crm_set_relationship", access=access) as tx:
             pid = maybe_person(tx.conn, person_id, person_email)
@@ -325,6 +329,7 @@ def build_tools(crm: CRM) -> list[tuple[Callable, bool]]:
             referrer = maybe_person(tx.conn, referred_by_person_id, referred_by_email)
             res = core.set_relationship(tx, oid, person_id=pid, type=type, tier=tier, stage=stage,
                                         cadence_days=cadence_days, next_step=next_step, next_step_due=next_step_due,
+                                        put_off_until=put_off_until,
                                         owner_org_id=owner, audience=audience, referred_by_person_id=referrer,
                                         conflict_flag=conflict_flag, conflict_note=conflict_note,
                                         qb_customer_ids=qb_customer_ids, notes=notes, cause_touch_id=cause_touch_id,

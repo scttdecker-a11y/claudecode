@@ -218,6 +218,8 @@ a.kpi:hover { border-color: var(--faint); }
 .row-side { display: flex; align-items: center; gap: 8px; flex: none; }
 .who { color: var(--muted); font-size: 12px; }
 .who a:hover { color: var(--text); text-decoration: underline; }
+.mail-link { display: inline-flex; vertical-align: -2px; margin-left: 4px; color: var(--muted); }
+.mail-link:hover { color: var(--accent-ink); }
 .list-more { margin-top: 6px; }
 .date-chip { flex: none; width: 46px; text-align: center; border: 1px solid var(--line); border-radius: 8px; padding: 3px 0; line-height: 1.1; }
 .date-chip .m { font-size: 10px; font-weight: 700; color: var(--red); text-transform: uppercase; }
@@ -389,6 +391,7 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
   .main { padding: 16px 14px 60px; }
   .review-sides { grid-template-columns: 1fr; }
 }
+@media (max-width: 560px) { .row-side { flex-direction: column; align-items: stretch; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 .stack { display: flex; flex-direction: column; gap: 12px; }
 .static-value { height: 32px; display: flex; align-items: center; font-weight: 600; }

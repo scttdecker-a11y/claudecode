@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 from . import timeutil
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 
 def _schema_sql() -> str:
@@ -50,9 +50,14 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE crm_org_links_v2")
 
 
+def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
+    """Version 4: a relationship can be put off until a date."""
+    conn.execute("ALTER TABLE crm_relationships ADD COLUMN put_off_until TEXT")
+
+
 # Steps that bring an older database up to SCHEMA_VERSION: {from_version: function(conn)}.
 # Version 1 came from the first build, which was never deployed; it is rebuilt, not migrated.
-MIGRATIONS: dict[int, Any] = {2: _migrate_2_to_3}
+MIGRATIONS: dict[int, Any] = {2: _migrate_2_to_3, 3: _migrate_3_to_4}
 
 JSON_COLUMNS = {"aliases", "tags", "billing_emails", "qb_customer_ids", "evidence", "recent"}
 # Bookkeeping tables whose writes are not logged as data changes.

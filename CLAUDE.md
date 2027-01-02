@@ -38,6 +38,8 @@ sync jobs, and a local web app (`crm ui`). Read README.md for the design; this f
 - Caller names starting with `sync` belong to the sync jobs; tools refuse them.
 - Stage changes on relationships and opportunities go through `core.record_stage_change`.
 - The drafting log carries note bodies and assessments: only the subject before " — " is ever kept.
+- `put_off_until` on a relationship keeps it off every due count until that date (`queries.is_put_off`, passed to
+  `due_state`); never log a touch to quiet the due list.
 - The network map: an org or person with a `category` is a node. `crm_baselines` hold counts a source
   gave as totals (one row per record, source and source_ref); reads add touches after `through`, and a
   baseline's `last_at` counts as a touch. Baselines and categories follow merges.

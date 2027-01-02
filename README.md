@@ -55,7 +55,7 @@ name a call claims, so the registry's limits cannot be talked around.
 | `crm_search` | read | Orgs or people by name, domain, email, kind, relationship type, tier, stage, tag, conflict |
 | `crm_get_org` | read | One org: relationship and stage history, people, conflicts, opportunities, touches, PE owner, portfolio, links, OpenClaw entity |
 | `crm_get_person` | read | One person: emails (work first), phones, affiliations, their own relationship, touches, opportunities, recent notes, open reviews |
-| `crm_due` | read | Orgs and people past cadence, grouped by type (sponsors first); next steps due, upcoming, and already past |
+| `crm_due` | read | Orgs and people past cadence, grouped by type (sponsors first); next steps due, upcoming, and already past; who is put off and until when |
 | `crm_pipeline` | read | Relationship counts by stage and tier, people by type, open opportunities by stage and offer |
 | `crm_dashboard_snapshot` | read | `partners` (org relationships) or `contacts` (the relationship log) in the dashboard's document shapes |
 | `crm_can_contact` | read | Whether a note to this person may be prepared now, with every reason when not and when the cap lifts |
@@ -134,7 +134,7 @@ note the check would have refused. The CRM never sends anything: outreach stays 
 | `crm_people` | Every person: name (with the source and quality it came from), title, LinkedIn, notes, tags, `do_not_contact`, zone |
 | `crm_person_emails`, `crm_person_phones` | One owner per address or phone (the brief's `emails[]`, `phones[]`), work or personal |
 | `crm_affiliations` | Person ↔ org with role, primary flag, start and end dates |
-| `crm_relationships` | The owner's relationship to an org or to a person (one of `org_id`, `person_id`): type, tier, stage, cadence, next step and due date, audience (`board`, `sponsor`, `ceo`, `network`), `referred_by_person_id`, PE owner, QuickBooks customer IDs |
+| `crm_relationships` | The owner's relationship to an org or to a person (one of `org_id`, `person_id`): type, tier, stage, cadence, next step and due date, `put_off_until`, audience (`board`, `sponsor`, `ceo`, `network`), `referred_by_person_id`, PE owner, QuickBooks customer IDs |
 | `crm_opportunities` | One sale of one offer to one org: offer, stage (`identified`, `qualified`, `proposal`, `won`, `lost`), value, source, `origin_touch_id`, opened, closed |
 | `crm_stage_history` | Every stage change of a relationship or opportunity: from, to, when, by whom, the touch that caused it |
 | `crm_org_links` | Org-to-org facts: `owns`, `placed_owner`, `co_invests`, `invests`, `board`, `customer`, `partner`, `service`, `diligence`, `deal_interest`, `competes_with`, `refers`, `other`, with a label, start and end dates and source |
@@ -283,6 +283,10 @@ a link to open it. It is laid out like the familiar sales CRMs:
 - **Today:** who is past their touch cadence (sponsors first, with who to reach at each firm), next steps
   with a Done button (and steps whose dates have passed, to confirm or clear),
   meetings coming up, recent activity, open opportunities and the review count.
+- **Today's due list:** "Not now" puts a firm or person off for one month, three months or until a date. It
+  waits under "put off" with a Bring back button and returns by itself on the date; no touch is logged. A
+  mail icon beside each named person opens a blank email in your mail app; it is left out for people marked
+  do not contact (they are not listed) or with no work email.
 - **Companies and People:** sortable tables with filters (relationship, tier, stage, group, recency, due only;
   for companies also segment and target list, from tags such as `target: <list>`). A company tagged
   `conflict-check` shows "Check first".
